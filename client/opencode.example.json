@@ -3,16 +3,21 @@
   "providers": {
     "basalt": {
       "name": "basalt (Qwen4-35B-A3B)",
-      "env": ["BASALT_API_KEY"],
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
-        "baseURL": "http://127.0.0.1:18080/v1"
+        "baseURL": "http://127.0.0.1:18080/v1",
+        "apiKey": "{file:~/.config/basalt-connect/api-key}"
       },
       "models": {
         "Qwen4-35B-A3B": {
           "name": "Qwen4 35B A3B (basalt)",
-          "limit": { "context": 262144, "output": 32768 },
-          "capabilities": { "tools": true }
+          "limit": {
+            "context": 262144,
+            "output": 32768
+          },
+          "capabilities": {
+            "tools": true
+          }
         }
       }
     }

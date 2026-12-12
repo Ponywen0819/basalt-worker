@@ -1,0 +1,12 @@
+{
+  "name": "basalt-worker",
+  "description": "Plugins for the basalt-worker setup",
+  "owner": { "name": "basalt-worker" },
+  "plugins": [
+    {
+      "name": "basalt",
+      "source": "./claude-plugin",
+      "description": "Delegate tasks to opencode on the basalt server (Qwen4-35B-A3B)"
+    }
+  ]
+}

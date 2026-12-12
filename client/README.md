@@ -8,7 +8,7 @@ login lasts about a month.
 It does not contain any passwords or tokens. You get two things separately:
 
 - permission for your Google account (the server owner adds your email);
-- the basalt API key, which you keep in the `BASALT_API_KEY` environment variable.
+- the basalt API key, which you keep in a private file (see section 4).
 
 ## 1. Install cloudflared
 
@@ -92,16 +92,21 @@ on Linux, `~/Library/Caches/basalt-connect/` on macOS, and
 
 ## 4. opencode
 
-Copy `opencode.example.json` to `~/.config/opencode/opencode.json`, or merge it into
-the file you already have. Then set the key in your environment:
-
-```
-export BASALT_API_KEY='...'          # macOS / Linux, e.g. in ~/.zshrc or ~/.bashrc
-setx BASALT_API_KEY "..."            # Windows, then open a new terminal
-```
-
-Start the forwarder (`basalt-connect start`) and run opencode. The model is
-`basalt/Qwen4-35B-A3B`.
+1. Save the basalt API key in a file that only you can read:
+   - macOS / Linux:
+     ```
+     mkdir -p ~/.config/basalt-connect
+     printf '%s' 'THE-KEY' > ~/.config/basalt-connect/api-key
+     chmod 600 ~/.config/basalt-connect/api-key
+     ```
+   - Windows: create `%USERPROFILE%\.config\basalt-connect\api-key` with
+     the key as its only content.
+2. Copy `opencode.example.json` to `~/.config/opencode/opencode.json`, or merge
+   it into the file you already have. It reads the key from that file
+   (`{file:~/.config/basalt-connect/api-key}`), so the config itself contains
+   no secret.
+3. Start the forwarder (`basalt-connect start`) and run opencode. The model is
+   `basalt/Qwen4-35B-A3B`.
 
 The server handles one request at a time, so opencode's background requests
 wait their turn.

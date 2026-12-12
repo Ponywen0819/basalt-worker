@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+# basalt-dispatch: hand one task to opencode (model on the basalt server) in an
+# isolated git worktree, then let the caller review, apply or discard it.
+#
+#   basalt-dispatch run [--title T] [--timeout SEC] [--in-place] [PROMPT...]
+#       PROMPT from the arguments, or from stdin when none are given.
+#   basalt-dispatch diff    WORKTREE    status and full diff (incl. new files)
+#   basalt-dispatch apply   WORKTREE    copy the changes into the main checkout, remove the worktree
+#   basalt-dispatch discard WORKTREE    remove the worktree and its changes
+#   basalt-dispatch list                opencode worktrees of this repository
+#   basalt-dispatch status              basalt-connect status + task worktrees
+#
+# Environment: BASALT_MODEL (default basalt/Qwen4-35B-A3B), OPENCODE_BIN,
+# BASALT_DISPATCH_TIMEOUT (seconds, default 1800).
+#
+# One task at a time: basalt serves one request at a time, so a second
+# dispatch waits for the first (lock in $TMPDIR).
+
+set -uo pipefail
+
+MODEL=${BASALT_MODEL:-basalt/Qwen4-35B-A3B}
+TIMEOUT=${BASALT_DISPATCH_TIMEOUT:-1800}
+STATE_DIR=${CLAUDE_PLUGIN_DATA:-${XDG_CACHE_HOME:-$HOME/.cache}/basalt-dispatch}
+LOCK_DIR="${TMPDIR:-/tmp}/basalt-dispatch-$(id -u).lock"
+
+die() { echo "basalt-dispatch: $*" >&2; exit 1; }
+
+find_opencode() {
+  if [[ -n "${OPENCODE_BIN:-}" ]]; then echo "$OPENCODE_BIN"; return; fi
+  if command -v opencode >/dev/null 2>&1; then command -v opencode; return; fi
+  local p
+  for p in "$HOME/.opencode/bin/opencode" "$HOME/.local/bin/opencode"; do
+    [[ -x "$p" ]] && { echo "$p"; return; }
+  done
+  die "opencode not found (set OPENCODE_BIN or put it in PATH)"
+}
+
+find_basalt_connect() {
+  command -v basalt-connect 2>/dev/null && return
+  local p
+  for p in "$HOME/.local/bin/basalt-connect" "$HOME/bin/basalt-connect" /usr/local/bin/basalt-connect; do
+    [[ -x "$p" ]] && { echo "$p"; return; }
+  done
+  die "basalt-connect not found (install it in PATH)"
+}
+
+main_root() { # top of the main checkout, also when called from a worktree
+  local common
+  common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || return 1
+  dirname "$common"
+}
+
+# A worktree argument must be a linked worktree of this repository, never the
+# main checkout, so apply/discard cannot touch anything else.
+check_worktree() {
+  local wt=$1 root real
+  [[ -d "$wt" ]] || die "no such directory: $wt"
+  root=$(main_root) || die "not inside a git repository"
+  real=$(cd "$wt" && pwd -P)
+  [[ "$real" != "$(cd "$root" && pwd -P)" ]] || die "$wt is the main checkout, not a task worktree"
+  git -C "$root" worktree list --porcelain | grep -qxF "worktree $real" \
+    || die "$wt is not a worktree of $(basename "$root")"
+  echo "$real"
+}
+
+acquire_lock() {
+  local waited=0
+  while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+    local holder
+    holder=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+    if [[ -n "$holder" ]] && ! kill -0 "$holder" 2>/dev/null; then
+      rm -rf "$LOCK_DIR"; continue          # stale lock from a dead dispatch
+    fi
+    (( waited == 0 )) && echo "basalt-dispatch: another task is running (pid ${holder:-?}); waiting ..." >&2
+    sleep 2; waited=$((waited + 2))
+    (( waited < TIMEOUT )) || die "gave up waiting for the other task after ${TIMEOUT}s"
+  done
+  echo $$ > "$LOCK_DIR/pid"
+  trap 'rm -rf "$LOCK_DIR"' EXIT
+}
+
+show_changes() { # worktree
+  local wt=$1
+  git -C "$wt" add -A -N . >/dev/null 2>&1   # make new files visible to diff
+  echo "--- changed files:"
+  git -C "$wt" status --short
+  echo "--- diff stat:"
+  git -C "$wt" diff --stat HEAD
+}
+
+cmd_run() {
+  local title="" in_place=0 prompt
+  while (( $# )); do
+    case $1 in
+      --title) title=${2:?--title needs a value}; shift 2 ;;
+      --timeout) TIMEOUT=${2:?--timeout needs a value}; shift 2 ;;
+      --in-place) in_place=1; shift ;;
+      --) shift; break ;;
+      -*) die "unknown option $1" ;;
+      *) break ;;
+    esac
+  done
+  if (( $# )); then prompt="$*"; else prompt=$(cat); fi
+  [[ -n "${prompt//[[:space:]]/}" ]] || die "empty prompt"
+
+  local oc root
+  oc=$(find_opencode)
+  if (( in_place == 0 )); then
+    root=$(main_root) || die "not a git repository; use --in-place to let opencode edit the current directory directly"
+    cd "$root" || exit 1
+    if [[ -n "$(git status --porcelain)" ]]; then
+      echo "note: the main checkout has uncommitted changes; the worktree starts from HEAD and will not see them." >&2
+    fi
+  fi
+
+  local bc
+  bc=$(find_basalt_connect) || exit 1
+  "$bc" ensure >/dev/null || die "basalt-connect ensure failed (login needed? run: basalt-connect login)"
+
+  acquire_lock
+  mkdir -p "$STATE_DIR/logs"
+  local stamp log out
+  stamp=$(date +%Y%m%d-%H%M%S)
+  log="$STATE_DIR/logs/$stamp.log"
+  out="$STATE_DIR/logs/$stamp.answer"
+  [[ -n "$title" ]] || title="basalt-dispatch $stamp"
+
+  local args=(run --standalone --archived --auto --model "$MODEL" --title "$title")
+  (( in_place )) || args+=(--worktree)
+
+  local tmo=()
+  command -v timeout >/dev/null 2>&1 && tmo=(timeout --kill-after=10 "$TIMEOUT")
+
+  local start rc
+  start=$(date +%s)
+  ${tmo[@]+"${tmo[@]}"} "$oc" "${args[@]}" -- "$prompt" >"$out" 2>"$log" </dev/null
+  rc=$?
+  local secs=$(( $(date +%s) - start ))
+
+  # opencode prints "worktree <path>" on stderr when it creates one.
+  local wt
+  wt=$(sed 's/\x1b\[[0-9;]*m//g' "$log" | awk '$1 == "worktree" { print $2; exit }')
+
+  echo "=== basalt-dispatch: opencode exit $rc after ${secs}s (model $MODEL)"
+  (( rc == 124 )) && echo "=== timed out after ${TIMEOUT}s"
+  [[ -n "$wt" ]] && echo "=== worktree: $wt"
+  echo "=== progress log: $log"
+  echo "=== opencode's answer:"
+  sed 's/\x1b\[[0-9;]*m//g' "$out"
+  echo
+  if [[ -n "$wt" && -d "$wt" ]]; then
+    show_changes "$wt"
+    echo "=== next: review with 'basalt-dispatch diff $wt', then 'basalt-dispatch apply $wt' or 'basalt-dispatch discard $wt'"
+  elif (( in_place == 0 )); then
+    echo "=== no worktree was reported; see the progress log"
+  fi
+  return "$rc"
+}
+
+cmd_diff() {
+  local wt
+  wt=$(check_worktree "${1:?usage: basalt-dispatch diff WORKTREE}") || exit 1
+  show_changes "$wt"
+  echo "--- diff:"
+  git -C "$wt" diff HEAD
+}
+
+cmd_apply() {
+  local wt root patch
+  wt=$(check_worktree "${1:?usage: basalt-dispatch apply WORKTREE}") || exit 1
+  root=$(main_root)
+  git -C "$wt" add -A
+  patch=$(mktemp)
+  git -C "$wt" diff --cached --binary HEAD > "$patch"
+  if [[ ! -s "$patch" ]]; then
+    rm -f "$patch"; echo "No changes in $wt."; return 0
+  fi
+  local base_wt base_root
+  base_wt=$(git -C "$wt" rev-parse HEAD)
+  base_root=$(git -C "$root" rev-parse HEAD)
+  [[ "$base_wt" == "$base_root" ]] || echo "note: the main checkout moved since the task started ($base_wt -> $base_root)." >&2
+  # Plain apply leaves the index alone; fall back to a 3-way merge (which does
+  # stage the result) only when the checkout has diverged.
+  if ! git -C "$root" apply --whitespace=nowarn "$patch" 2>/dev/null; then
+    echo "note: plain apply failed, trying a 3-way merge (result will be staged)." >&2
+    if ! git -C "$root" apply --3way --whitespace=nowarn "$patch"; then
+      echo "basalt-dispatch: patch did not apply cleanly; the worktree is kept at $wt and the patch at $patch" >&2
+      return 1
+    fi
+  fi
+  rm -f "$patch"
+  git -C "$root" worktree remove --force "$wt"
+  echo "Applied changes from $wt to $root (not committed) and removed the worktree."
+  git -C "$root" status --short
+}
+
+cmd_discard() {
+  local wt root
+  wt=$(check_worktree "${1:?usage: basalt-dispatch discard WORKTREE}") || exit 1
+  root=$(main_root)
+  git -C "$root" worktree remove --force "$wt"
+  echo "Discarded $wt."
+}
+
+cmd_list() {
+  local root
+  root=$(main_root) || die "not inside a git repository"
+  git -C "$root" worktree list | awk -v r="$root" '$1 != r'
+}
+
+cmd_status() {
+  local bc
+  bc=$(find_basalt_connect) || exit 1
+  "$bc" status
+  if main_root >/dev/null 2>&1; then
+    echo "task worktrees:"
+    cmd_list | sed 's/^/  /'
+  fi
+}
+
+case "${1:-}" in
+  run) shift; cmd_run "$@" ;;
+  diff) shift; cmd_diff "$@" ;;
+  apply) shift; cmd_apply "$@" ;;
+  discard) shift; cmd_discard "$@" ;;
+  list) shift; cmd_list ;;
+  status) shift; cmd_status ;;
+  -h|--help|help|"") sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) die "unknown command $1 (try --help)" ;;
+esac

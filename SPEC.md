@@ -284,9 +284,9 @@ basalt-connect
 ### 5.6 opencode 設定
 
 - 依 opencode 現行文件（2026-12）：頂層 `providers`，provider 用 `"package": "@opencode/ai/providers/openai-compatible"`，`settings.baseURL` = `http://127.0.0.1:18080/v1`
-- API key：用 provider 的 `"env": ["BASALT_API_KEY"]`，使用者把 key 放在環境變數，**設定檔裡沒有 key**
+- API key：`settings.apiKey` = `{file:~/.config/basalt-connect/api-key}`，key 放在使用者自己權限 600 的檔案，**設定檔裡沒有 key**。實測 openai-compatible package 支援 `settings.apiKey` 和 `{file:}`。不用環境變數，因為 opencode 的背景服務和從 GUI 開的 Claude Code 不一定讀得到 shell 的環境變數
 - model id：`Qwen4-35B-A3B`（basalt `/v1/models` 實測），`limit.context` 262144，`capabilities.tools` true；預設模型 `basalt/Qwen4-35B-A3B`
-- 範例：`client/opencode.example.json`。**尚未用真的 opencode 實測**（驗收第 6 條）
+- 範例：`client/opencode.example.json`。2026-12-12 已用 opencode v2.5.1 實測：能列模型、能完成含工具呼叫（讀檔、改檔、執行測試）的任務（驗收第 6 條）
 
 ### 5.7 支援平台與 client 需求
 
@@ -357,11 +357,34 @@ basalt-connect（背景）→ Cloudflare Access → Tunnel → basalt
 - plugin 依賴第一階段的 `basalt-connect`（在 PATH 中）和已設定好的 opencode；缺任何一個時，hook 印出提示，不讓 Claude Code 出錯
 - basalt 一次只處理一個請求（§3.2）：派工要一次一個，不同時開多個 opencode，否則會排隊
 
-**待驗證（實作第二階段前要先查清楚）**
+**實作（2026-12-12，`claude-plugin/` v0.1.0）**
 
-- opencode 非互動模式的確切指令、怎麼指定 provider / 模型、輸出格式（能否拿到結構化結果）、結束碼
-- Claude Code plugin 的結構：hook 的設定方式、SessionStart hook 能否啟動背景程序而不被等待、skill / subagent 的寫法與安裝方式
-- 派工時 opencode 的工作目錄與檔案權限：opencode 會直接改檔案，要決定讓它在原目錄改，還是在獨立的 git worktree 裡改再由 Claude Code 合併
+查證結果（opencode v2.5.1、Claude Code plugin 文件 2026-12）：
+
+| 項目 | 結果 |
+|---|---|
+| opencode 非互動模式 | `opencode run [flags] <訊息>`：`--model provider/model`、`--format json`、`--worktree`、`--auto`（自動核准沒被明確 deny 的權限）、`--archived`、`--title`、`--standalone`（私有 server，不靠背景服務）。最終回答在 stdout，進度與 `worktree <路徑>` 在 stderr，成功結束碼 0 |
+| worktree | `--worktree` 在 `~/.local/share/opencode/worktree/<hash>/<隨機名>` 建 detached HEAD 的 git worktree，從 `HEAD` 開始，改動不 commit |
+| Claude Code plugin | `.claude-plugin/plugin.json`（只有 `name` 必填）；`hooks/hooks.json`；`skills/<名>/SKILL.md`；`bin/` 會加進 Bash 工具的 PATH；`${CLAUDE_PLUGIN_ROOT}`、`${CLAUDE_PLUGIN_DATA}` |
+| SessionStart hook | exit 0 時 stdout 純文字成為 Claude 的 context；JSON 可帶 `additionalContext`（給 Claude）和 `systemMessage`（給使用者）；非零結束碼不擋 session |
+
+設計：
+
+- 派工腳本 `bin/basalt-dispatch`：`run`（預設開 worktree，prompt 從 stdin）、`diff`、`apply`（把 worktree 的改動套回主目錄、不 commit、刪 worktree）、`discard`、`list`、`status`
+  - 一次一個任務：用 `$TMPDIR` 下的鎖目錄排隊，第二個派工會等第一個做完
+  - `apply` / `discard` 只接受這個 repo 的非主 worktree，避免誤刪
+  - 呼叫 `opencode run --standalone --archived --auto --worktree --model basalt/Qwen4-35B-A3B`
+- skill `basalt:delegate`：什麼適合派、怎麼寫自足的 prompt、怎麼審查（自己看 diff、自己跑測試），再決定 apply 或 discard
+- skill `/basalt:status`（只能使用者叫用）
+- 工作目錄：**在獨立 worktree 改，由 Claude 審查後套回**（原本的待決定事項）
+- opencode 的 API key 改用 `{file:}` 讀檔（見 §5.6）
+
+實測（這台機器）：派工 → opencode 在 worktree 加函式、寫測試、跑測試，10–21 秒完成；`diff` / `apply` / `discard` 與防呆正常；兩個派工同時送出時第二個會等；SessionStart hook 三種情況（正常、需要登入、沒裝 basalt-connect）輸出正確，需要登入時 8 ms 返回。**尚未在 Claude Code 裡實際安裝 plugin 測**（驗收第 16、18 條）
+
+已知限制：
+
+- `--auto` 讓 opencode 自己核准工具呼叫；它的 shell 指令以使用者身分執行，worktree 只隔離檔案改動。README 建議在 opencode 設定加 `deny` 規則（例如 `git push`）
+- worktree 從 `HEAD` 開始，看不到主目錄未 commit 的改動
 
 ## 6. 專案目錄規劃
 
@@ -384,9 +407,12 @@ basalt-worker/
     ├── dist/                編譯產出 + SHA256SUMS（不進 git）
     ├── opencode.example.json
     └── README.md
+├── .claude-plugin/marketplace.json   讓這個 repo 可當 plugin marketplace 安裝
 └── claude-plugin/           第二階段：Claude Code plugin（§5.9）
+    ├── .claude-plugin/plugin.json
     ├── hooks/               SessionStart → basalt-connect ensure
-    ├── skills/ 或 agents/    派工給 opencode 的說明
+    ├── bin/basalt-dispatch  派工 / 審查 / 套用 / 丟棄
+    ├── skills/              delegate、status
     └── README.md
 ```
 

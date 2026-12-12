@@ -1,0 +1,6 @@
+# large or machine-local files (SPEC §6)
+models/
+bench-runs/
+secrets/
+client/dist/
+.venv/

@@ -1,0 +1,25 @@
+# systemd user unit for the basalt inference server (SPEC §3.2).
+# Installed by server/install.sh into ~/.config/systemd/user/.
+[Unit]
+Description=basalt inference server (Qwen4-35B-A3B NVFP4)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@REPO@/basalt
+Environment=PATH=/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=@REPO@/basalt/bin/basalt serve @REPO@/models/Qwen4-35B-A3B-NVFP4.basalt \
+    --kv nvfp4 \
+    --max-context 262144 \
+    --ple-io direct \
+    --api-key-file @REPO@/secrets/basalt-api-key
+Restart=on-failure
+RestartSec=10
+# the model takes about 90 s to load
+TimeoutStartSec=300
+TimeoutStopSec=60
+KillMode=mixed
+
+[Install]
+WantedBy=default.target

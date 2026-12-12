@@ -1,0 +1,15 @@
+# systemd user unit for the basalt Cloudflare Tunnel (SPEC §3.3).
+# Installed by server/install.sh into ~/.config/systemd/user/.
+[Unit]
+Description=Cloudflare Tunnel for basalt.ponygames.net
+After=network-online.target basalt.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/cloudflared --no-autoupdate tunnel --config @REPO@/server/cloudflared.yml run
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

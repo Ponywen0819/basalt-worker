@@ -1,0 +1,10 @@
+# cloudflared config for the basalt tunnel (SPEC §3.3).
+# No secrets here: the tunnel credentials stay in ~/.cloudflared/<tunnel-id>.json (mode 400).
+tunnel: 783d5f07-01f6-4375-9ae9-1a7bb58536a0
+credentials-file: /home/user/.cloudflared/783d5f07-01f6-4375-9ae9-1a7bb58536a0.json
+
+ingress:
+  # TCP mode: clients reach it with `cloudflared access tcp`, basalt sees Host 127.0.0.1:8080
+  - hostname: basalt.ponygames.net
+    service: tcp://127.0.0.1:8080
+  - service: http_status:404

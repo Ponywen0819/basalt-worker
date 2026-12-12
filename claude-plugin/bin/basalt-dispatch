@@ -2,8 +2,10 @@
 # basalt-dispatch: hand one task to opencode (model on the basalt server) in an
 # isolated git worktree, then let the caller review, apply or discard it.
 #
-#   basalt-dispatch run [--title T] [--timeout SEC] [--in-place] [PROMPT...]
+#   basalt-dispatch run [--title T] [--timeout SEC] [--from-head] [--in-place] [PROMPT...]
 #       PROMPT from the arguments, or from stdin when none are given.
+#       The worktree starts from the checkout as it is now: uncommitted and
+#       untracked (not ignored) files included. --from-head starts from HEAD.
 #   basalt-dispatch diff    WORKTREE    status and full diff (incl. new files)
 #   basalt-dispatch apply   WORKTREE    copy the changes into the main checkout, remove the worktree
 #   basalt-dispatch discard WORKTREE    remove the worktree and its changes
@@ -88,13 +90,31 @@ show_changes() { # worktree
   git -C "$wt" diff --stat HEAD
 }
 
+# Commit the working tree as it is now (tracked changes and untracked files that
+# are not ignored) on top of HEAD, without touching the checkout, its index or
+# its stashes. Prints the commit id; prints HEAD when there is nothing to add.
+snapshot_commit() {
+  local head tree idx
+  head=$(git rev-parse --verify -q HEAD) || die "the repository has no commits yet; commit something first or use --in-place"
+  if [[ -z "$(git status --porcelain)" ]]; then echo "$head"; return; fi
+  idx=$(mktemp)
+  cp "$(git rev-parse --git-path index)" "$idx" 2>/dev/null || true
+  tree=$(GIT_INDEX_FILE=$idx git add -A . && GIT_INDEX_FILE=$idx git write-tree) \
+    || { rm -f "$idx"; die "could not snapshot the working tree"; }
+  rm -f "$idx"
+  GIT_AUTHOR_NAME=basalt-dispatch GIT_AUTHOR_EMAIL=basalt-dispatch@localhost \
+  GIT_COMMITTER_NAME=basalt-dispatch GIT_COMMITTER_EMAIL=basalt-dispatch@localhost \
+    git commit-tree "$tree" -p "$head" -m "basalt-dispatch snapshot of uncommitted changes"
+}
+
 cmd_run() {
-  local title="" in_place=0 prompt
+  local title="" in_place=0 from_head=0 prompt
   while (( $# )); do
     case $1 in
       --title) title=${2:?--title needs a value}; shift 2 ;;
       --timeout) TIMEOUT=${2:?--timeout needs a value}; shift 2 ;;
       --in-place) in_place=1; shift ;;
+      --from-head) from_head=1; shift ;;
       --) shift; break ;;
       -*) die "unknown option $1" ;;
       *) break ;;
@@ -108,8 +128,8 @@ cmd_run() {
   if (( in_place == 0 )); then
     root=$(main_root) || die "not a git repository; use --in-place to let opencode edit the current directory directly"
     cd "$root" || exit 1
-    if [[ -n "$(git status --porcelain)" ]]; then
-      echo "note: the main checkout has uncommitted changes; the worktree starts from HEAD and will not see them." >&2
+    if (( from_head )) && [[ -n "$(git status --porcelain)" ]]; then
+      echo "note: --from-head: the worktree starts from HEAD and will not see the uncommitted changes." >&2
     fi
   fi
 
@@ -125,8 +145,21 @@ cmd_run() {
   out="$STATE_DIR/logs/$stamp.answer"
   [[ -n "$title" ]] || title="basalt-dispatch $stamp"
 
+  # The task worktree is created here rather than with opencode's --worktree,
+  # which always starts from HEAD. Its HEAD is the base (a snapshot commit when
+  # the checkout is dirty), so 'diff HEAD' shows only opencode's changes.
+  local wt="" base
+  if (( in_place == 0 )); then
+    if (( from_head )); then base=$(git rev-parse --verify -q HEAD) || die "the repository has no commits yet"
+    else base=$(snapshot_commit) || exit 1; fi
+    wt="$STATE_DIR/worktrees/$(basename "$root")-$stamp-$$"
+    mkdir -p "$STATE_DIR/worktrees"
+    git worktree add -q --detach "$wt" "$base" || die "could not create the task worktree"
+    [[ "$base" == "$(git rev-parse HEAD)" ]] || echo "note: the worktree includes the checkout's uncommitted changes." >&2
+    cd "$wt" || exit 1
+  fi
+
   local args=(run --standalone --archived --auto --model "$MODEL" --title "$title")
-  (( in_place )) || args+=(--worktree)
 
   local tmo=()
   command -v timeout >/dev/null 2>&1 && tmo=(timeout --kill-after=10 "$TIMEOUT")
@@ -136,10 +169,6 @@ cmd_run() {
   ${tmo[@]+"${tmo[@]}"} "$oc" "${args[@]}" -- "$prompt" >"$out" 2>"$log" </dev/null
   rc=$?
   local secs=$(( $(date +%s) - start ))
-
-  # opencode prints "worktree <path>" on stderr when it creates one.
-  local wt
-  wt=$(sed 's/\x1b\[[0-9;]*m//g' "$log" | awk '$1 == "worktree" { print $2; exit }')
 
   echo "=== basalt-dispatch: opencode exit $rc after ${secs}s (model $MODEL)"
   (( rc == 124 )) && echo "=== timed out after ${TIMEOUT}s"
@@ -151,8 +180,6 @@ cmd_run() {
   if [[ -n "$wt" && -d "$wt" ]]; then
     show_changes "$wt"
     echo "=== next: review with 'basalt-dispatch diff $wt', then 'basalt-dispatch apply $wt' or 'basalt-dispatch discard $wt'"
-  elif (( in_place == 0 )); then
-    echo "=== no worktree was reported; see the progress log"
   fi
   return "$rc"
 }
@@ -175,30 +202,70 @@ cmd_apply() {
   if [[ ! -s "$patch" ]]; then
     rm -f "$patch"; echo "No changes in $wt."; return 0
   fi
-  local base_wt base_root
-  base_wt=$(git -C "$wt" rev-parse HEAD)
-  base_root=$(git -C "$root" rev-parse HEAD)
-  [[ "$base_wt" == "$base_root" ]] || echo "note: the main checkout moved since the task started ($base_wt -> $base_root)." >&2
-  # Plain apply leaves the index alone; fall back to a 3-way merge (which does
-  # stage the result) only when the checkout has diverged.
+  local start_head
+  start_head=$(git -C "$wt" rev-parse HEAD)
+  # A snapshot commit sits on top of the HEAD the task started from.
+  [[ "$(git -C "$wt" log -1 --format=%an HEAD)" == basalt-dispatch ]] && start_head=$(git -C "$wt" rev-parse HEAD^)
+  [[ "$start_head" == "$(git -C "$root" rev-parse HEAD)" ]] \
+    || echo "note: the main checkout's HEAD moved since the task started." >&2
+  # Plain apply touches only the working tree. When the checkout changed in the
+  # meantime, merge file by file (base = the worktree's starting point) and
+  # write nothing unless every file merges cleanly.
   if ! git -C "$root" apply --whitespace=nowarn "$patch" 2>/dev/null; then
-    echo "note: plain apply failed, trying a 3-way merge (result will be staged)." >&2
-    if ! git -C "$root" apply --3way --whitespace=nowarn "$patch"; then
-      echo "basalt-dispatch: patch did not apply cleanly; the worktree is kept at $wt and the patch at $patch" >&2
+    echo "note: the checkout changed since the task started; merging file by file." >&2
+    if ! merge_files "$root" "$wt"; then
+      echo "basalt-dispatch: could not merge cleanly; nothing was changed. The worktree is kept at $wt and the patch at $patch" >&2
       return 1
     fi
   fi
   rm -f "$patch"
-  git -C "$root" worktree remove --force "$wt"
+  remove_worktree "$root" "$wt"
   echo "Applied changes from $wt to $root (not committed) and removed the worktree."
   git -C "$root" status --short
+}
+
+# Three-way merge of the worktree's changes into the checkout, without touching
+# the index. Dry run first: any conflict, binary file or clash leaves all files as they were.
+merge_files() { # root worktree
+  local root=$1 wt=$2 tmp st f ok=1 i=0
+  tmp=$(mktemp -d)
+  while IFS=$'\t' read -r st f; do
+    i=$((i + 1)); local dst="$root/$f" out="$tmp/$i.out"
+    case $st in
+      A) if [[ -e "$dst" ]] && ! cmp -s "$dst" "$wt/$f"; then echo "  conflict: $f was also created in the checkout" >&2; ok=0
+         else cp "$wt/$f" "$out"; fi ;;
+      D) if [[ -e "$dst" ]] && ! git -C "$wt" show "HEAD:$f" | cmp -s - "$dst"; then echo "  conflict: $f was deleted by the task but changed in the checkout" >&2; ok=0; fi ;;
+      M) [[ -f "$dst" ]] || { echo "  conflict: $f is missing in the checkout" >&2; ok=0; continue; }
+         git -C "$wt" show "HEAD:$f" > "$tmp/base"
+         cp "$dst" "$out"
+         if ! git merge-file -q "$out" "$tmp/base" "$wt/$f" 2>/dev/null; then echo "  conflict: $f" >&2; ok=0; fi ;;
+      *) echo "  unsupported change $st: $f" >&2; ok=0 ;;
+    esac
+  done < <(git -C "$wt" diff --cached --no-renames --name-status HEAD)
+  if (( ok )); then
+    i=0
+    while IFS=$'\t' read -r st f; do
+      i=$((i + 1)); local dst="$root/$f" out="$tmp/$i.out"
+      case $st in
+        D) rm -f "$dst" ;;
+        *) mkdir -p "$(dirname "$dst")"; cat "$out" > "$dst"
+           [[ -x "$wt/$f" ]] && chmod +x "$dst" ;;
+      esac
+    done < <(git -C "$wt" diff --cached --no-renames --name-status HEAD)
+  fi
+  rm -rf "$tmp"
+  (( ok ))
+}
+
+remove_worktree() { # root worktree
+  git -C "$1" worktree remove --force "$2" && git -C "$1" worktree prune
 }
 
 cmd_discard() {
   local wt root
   wt=$(check_worktree "${1:?usage: basalt-dispatch discard WORKTREE}") || exit 1
   root=$(main_root)
-  git -C "$root" worktree remove --force "$wt"
+  remove_worktree "$root" "$wt"
   echo "Discarded $wt."
 }
 
@@ -225,6 +292,6 @@ case "${1:-}" in
   discard) shift; cmd_discard "$@" ;;
   list) shift; cmd_list ;;
   status) shift; cmd_status ;;
-  -h|--help|help|"") sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//' ;;
+  -h|--help|help|"") sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) die "unknown command $1 (try --help)" ;;
 esac

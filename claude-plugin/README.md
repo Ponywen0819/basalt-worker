@@ -7,7 +7,7 @@ runs the checks itself, and then applies or discards the change. Claude remains
 responsible for the result.
 
 ```
-Claude Code ── basalt-dispatch run ──> opencode run --worktree --model basalt/Qwen4-35B-A3B
+Claude Code ── basalt-dispatch run (task worktree) ──> opencode run --model basalt/Qwen4-35B-A3B
                                           │ http://127.0.0.1:18080/v1
                                           ▼
                                       basalt-connect → Cloudflare Access → Tunnel → basalt
@@ -60,7 +60,16 @@ change if it is good. Applied changes are left uncommitted.
 
 - basalt handles one request at a time. `basalt-dispatch` runs one task at a
   time and waits for any task already running.
-- The worktree starts from `HEAD`, so opencode does not see uncommitted changes.
+- The task worktree is a copy of your checkout as it is when the task starts,
+  uncommitted and untracked files included, but not files your `.gitignore`
+  excludes. If those are needed (a `.env`, built dependencies), the task cannot
+  see them. `basalt-dispatch run --from-head` starts from `HEAD` instead.
+- `apply` writes only opencode's changes and leaves your index alone. If you
+  edited the same lines while the task ran, it changes nothing and keeps the
+  worktree so the change can be merged by hand.
+- Task worktrees live under the plugin's data directory; a snapshot commit of
+  your uncommitted changes is their base. It is not on any branch and git
+  removes it once the worktree is gone.
 - opencode runs with `--auto`, which approves its own tool calls unless your
   opencode config denies them. Its shell commands run as you, outside the
   worktree's protection. To block risky commands, add `deny` rules under

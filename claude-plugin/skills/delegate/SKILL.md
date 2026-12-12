@@ -46,9 +46,9 @@ Only delegate what the user asked to delegate or clearly agreed to.
    EOF
    ```
 
-   - It works in a new git worktree that starts from `HEAD`. Uncommitted
-     changes in the user's checkout are not visible to it; if the task depends
-     on them, say so to the user (they may want to commit first) before running.
+   - It works in a new git worktree that starts from the user's checkout as it
+     is now, uncommitted changes and untracked files included (ignored files
+     such as `.env` are not copied). Nothing needs committing first.
    - basalt handles one request at a time: dispatch one task at a time and wait
      for it. A second dispatch blocks until the first finishes.
    - A typical task takes 20 s to a few minutes. Use a Bash timeout of at least
@@ -63,8 +63,11 @@ Only delegate what the user asked to delegate or clearly agreed to.
      do not rely on opencode's own report that they passed.
 
 4. **Decide.**
-   - Good: `basalt-dispatch apply <worktree>` copies the changes into the
-     user's checkout (uncommitted) and removes the worktree.
+   - Good: `basalt-dispatch apply <worktree>` copies opencode's changes into
+     the user's checkout (uncommitted, index untouched) and removes the
+     worktree. If the user edited the same files meanwhile it merges file by
+     file; on a conflict it changes nothing and keeps the worktree, and you
+     merge the reviewed change by hand.
    - Small problems: fix them yourself after applying, or dispatch a follow-up
      with precise instructions.
    - Wrong or messy: `basalt-dispatch discard <worktree>` and either redo the

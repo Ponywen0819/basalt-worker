@@ -387,6 +387,7 @@ basalt-connect（背景）→ Cloudflare Access → Tunnel → basalt
 
 - `--auto` 讓 opencode 自己核准工具呼叫；它的 shell 指令以使用者身分執行，worktree 只隔離檔案改動。README 建議在 opencode 設定加 `deny` 規則（例如 `git push`）
 - ~~worktree 從 `HEAD` 開始，看不到未 commit 的改動；同一檔案有未 commit 改動時 `apply` 失敗~~（2026-12-12 已改：見上方設計）。改版後實測：主目錄有未 commit 的 slugify / truncate 和未追蹤的 `test_textutil.py`，派 opencode 直接改這兩個檔（15 秒），diff 只含它的改動，`apply` 成功、index 沒被動、`test_textutil.py` 仍是未追蹤、26 個測試通過。假 opencode 測邊界：乾淨 repo、`.env` 不被複製、`--from-head`、opencode 失敗、非 git 目錄、沒有 commit 的 repo、派工後使用者改同檔不同行（自動合併，新增/刪除/執行權限都正確）、改同一行（不動任何檔、保留 worktree）全部符合預期
+- v0.2.0 桌面 app 新 session 實測：使用者只說「幫 `truncate` 加 `ellipsis` 參數並補測試」，改的是未 commit 的函式和未追蹤的測試檔。Claude 沒要求先 commit，自己補上規格沒講的情況（`n` 比結尾字串短時回傳截短的結尾字串）並寫進 prompt；opencode 14 秒完成；Claude 看 diff、在 worktree 跑測試，直接用 `apply` 套回（成功，index 沒被動，測試檔仍未追蹤），再在主目錄跑 32 個測試通過，沒有留下 worktree。從使用者送出到回報約 40 秒
 - worktree 不含 `.gitignore` 排除的檔案（`.env`、`node_modules` 等），任務需要它們時要另外處理
 
 ## 6. 專案目錄規劃

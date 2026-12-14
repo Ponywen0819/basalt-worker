@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// bgState records the background forwarder (SPEC §5.4 item 9).
+// bgState records the background forwarder (SPEC.md §4.3).
 type bgState struct {
 	PID     int       `json:"pid"`
 	Host    string    `json:"host"`

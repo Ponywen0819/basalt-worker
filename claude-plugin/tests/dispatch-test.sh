@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Dispatch tests with a fake opencode and a fake reviewer (approval-gate spec
-# §10: T9–T11, T15, T16, T20, T24, T25, T27, T28, T31 at hook level, and the
+# Dispatch tests with a fake opencode and a fake reviewer (SPEC.md
+# §8.2: T9–T11, T15, T16, T20, T24, T25, T27, T28, T31 at hook level, and the
 # existing dispatch edge cases). Needs the real opencode binary only for its
 # bundled Bun runtime. Run: tests/dispatch-test.sh [NAME...]
 set -uo pipefail

@@ -2,12 +2,12 @@
 //
 // Loaded only into the opencode that basalt-dispatch starts (through a task
 // specific OPENCODE_CONFIG_DIR). Every tool call and permission request is
-// classified by fixed rules (approval-gate spec §4): hard deny, auto allow, or
+// classified by fixed rules (SPEC.md §6.4): hard deny, auto allow, or
 // review. A review pauses the call: the request is written to
 // <gate>/pending/<SEQ>.json and the call waits for <gate>/decisions/<SEQ>.json,
 // written by the dispatch runner (reviewer model), by Claude or by the user.
 //
-// Plain JavaScript, no dependencies (spec §5). Runs inside opencode v2 (Bun).
+// Plain JavaScript, no dependencies (SPEC.md §6.5). Runs inside opencode v2 (Bun).
 
 import fs from "node:fs";
 import os from "node:os";
@@ -86,7 +86,7 @@ function realish(p) {
   }
 }
 
-// §4.3. Returns {lex, real, variable}: lexical absolute path with ~ and $HOME
+// SPEC.md §6.4.3. Returns {lex, real, variable}: lexical absolute path with ~ and $HOME
 // expanded, the same with symlinks resolved, and whether the word used ~ or $.
 function resolvePath(ctx, word, base) {
   let w = String(word);
@@ -204,7 +204,7 @@ function parseShell(cmd) {
 const isOpt = (w) => w.startsWith("-") && w !== "-";
 const nonOpts = (args) => args.filter((w) => !isOpt(w));
 
-// Files a segment writes, deletes, moves or creates (§4.1 R7, H2, R10).
+// Files a segment writes, deletes, moves or creates (SPEC.md §6.4.4).
 function writeTargets(words, redirs) {
   const [cmd, ...a] = words;
   const t = [];
@@ -576,7 +576,7 @@ function uMatch(ctx, action, cmdline, resources) {
   return resources.length > 0 && resources.every((r) => pats.some((p) => globMatch(p, r)));
 }
 
-// Tool layer (§4.1 H4, R14).
+// Tool layer (SPEC.md §6.4.1).
 function toolRule(ctx, tool) {
   if (!ctx.ok) return { result: "deny", rule: "H3" };
   const t = ctx.tools || {};
@@ -646,7 +646,7 @@ function nextSeqFactory(ctx) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// Write a pending request and wait for its decision (§5 G6–G8).
+// Write a pending request and wait for its decision (SPEC.md §6.5 G6–G8).
 async function review(ctx, state, req) {
   const seq = state.nextSeq();
   const start = Date.now();

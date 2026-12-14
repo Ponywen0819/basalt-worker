@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Task management for basalt-dispatch (approval-gate spec §6).
+"""Task management for basalt-dispatch (SPEC.md §6.3).
 
 Called by bin/basalt-dispatch; not meant to be run by hand. Holds the task
 state, the background runner that supervises opencode and calls the reviewer,

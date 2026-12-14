@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # basalt-dispatch: hand one task to opencode (model on the basalt server) in an
-# isolated git worktree, with an approval gate (approval-gate spec §6); then let
+# isolated git worktree, with an approval gate (SPEC.md §6.3); then let
 # the caller review, apply or discard the result.
 #
 #   basalt-dispatch start [--title T] [--timeout SEC] [--from-head] [--in-place] [--no-reviewer] [PROMPT...]

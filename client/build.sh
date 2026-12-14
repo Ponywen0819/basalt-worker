@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cross-compile basalt-connect for the six platforms in SPEC §5.7 into dist/,
+# Cross-compile basalt-connect for the six platforms in SPEC.md §4.4 into dist/,
 # plus SHA256SUMS. Static binaries (CGO off), standard library only.
 #
 #   ./build.sh                     version from git describe, defaults host/port

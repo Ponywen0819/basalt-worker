@@ -1,5 +1,5 @@
 // basalt-connect opens an authenticated local tunnel to a basalt server that sits
-// behind Cloudflare Access (SPEC §5). It drives an external cloudflared:
+// behind Cloudflare Access (SPEC.md §4). It drives an external cloudflared:
 //
 //	cloudflared access login https://<host>               (Google login in a browser)
 //	cloudflared access tcp --hostname <host> --url 127.0.0.1:<port>
@@ -38,11 +38,11 @@ const (
 	exitUsage         = 64
 )
 
-// The local listener is always loopback-only (SPEC §5.4 item 5). There is
+// The local listener is always loopback-only (SPEC.md §4.2). There is
 // deliberately no flag to change it.
 const listenAddr = "127.0.0.1"
 
-// Warn when the token has less than this left (SPEC §5.3).
+// Warn when the token has less than this left (SPEC.md §4.3).
 const renewWarnDays = 3
 
 type config struct {
@@ -143,7 +143,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	}
 }
 
-// parseConfig applies flags > environment > build-time defaults (SPEC §5.4 item 8).
+// parseConfig applies flags > environment > build-time defaults (SPEC.md §4.2).
 func parseConfig(cmd string, args []string, stderr io.Writer) (config, error) {
 	name := "basalt-connect"
 	if cmd != "" {

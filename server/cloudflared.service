@@ -1,4 +1,4 @@
-# systemd user unit for the basalt Cloudflare Tunnel (SPEC §3.3).
+# systemd user unit for the basalt Cloudflare Tunnel (SPEC.md §2.3).
 # Installed by server/install.sh into ~/.config/systemd/user/.
 [Unit]
 Description=Cloudflare Tunnel for basalt.ponygames.net

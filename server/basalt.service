@@ -1,4 +1,4 @@
-# systemd user unit for the basalt inference server (SPEC §3.2).
+# systemd user unit for the basalt inference server (SPEC.md §2.2).
 # Installed by server/install.sh into ~/.config/systemd/user/.
 [Unit]
 Description=basalt inference server (Qwen4-35B-A3B NVFP4)

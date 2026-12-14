@@ -22,7 +22,7 @@ func cloudflaredName() string {
 	return "cloudflared"
 }
 
-// findCloudflared looks in PATH first, then next to this executable (SPEC §5.4 item 1).
+// findCloudflared looks in PATH first, then next to this executable (SPEC.md §4.3).
 func findCloudflared() (string, error) {
 	if p, err := exec.LookPath("cloudflared"); err == nil {
 		return p, nil

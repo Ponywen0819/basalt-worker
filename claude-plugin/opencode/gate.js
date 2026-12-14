@@ -1,0 +1,800 @@
+// basalt gate: an approval gate for opencode tasks started by basalt-dispatch.
+//
+// Loaded only into the opencode that basalt-dispatch starts (through a task
+// specific OPENCODE_CONFIG_DIR). Every tool call and permission request is
+// classified by fixed rules (approval-gate spec §4): hard deny, auto allow, or
+// review. A review pauses the call: the request is written to
+// <gate>/pending/<SEQ>.json and the call waits for <gate>/decisions/<SEQ>.json,
+// written by the dispatch runner (reviewer model), by Claude or by the user.
+//
+// Plain JavaScript, no dependencies (spec §5). Runs inside opencode v2 (Bun).
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const VERSION = "0.3.0";
+const POLL_MS = 500;
+const SUPERVISOR_CHECK_MS = 5000;
+const DIFF_MAX = 8 * 1024;
+const AUDIT_RES_MAX = 500;
+const MUST_ESCALATE = new Set(["R4", "R5", "R6", "R9"]);
+
+// ---------------------------------------------------------------- context ---
+
+function makeContext(env = process.env) {
+  const need = ["BASALT_GATE_DIR", "BASALT_GATE_WORKTREE", "BASALT_GATE_MAIN", "BASALT_GATE_STATE", "BASALT_GATE_SUPERVISOR"];
+  const missing = need.filter((k) => !env[k]);
+  const home = env.HOME || os.homedir();
+  const ctx = {
+    ok: missing.length === 0,
+    missing,
+    home,
+    gate: env.BASALT_GATE_DIR || "",
+    worktree: env.BASALT_GATE_WORKTREE ? realish(env.BASALT_GATE_WORKTREE) : "",
+    main: env.BASALT_GATE_MAIN ? realish(env.BASALT_GATE_MAIN) : "",
+    state: env.BASALT_GATE_STATE ? realish(env.BASALT_GATE_STATE) : "",
+    supervisor: env.BASALT_GATE_SUPERVISOR || "",
+    inplace: env.BASALT_GATE_INPLACE === "1",
+    tools: null,
+    allowedDirs: new Set(), // P6: external_directory dirs allowed in this task
+    calls: new Map(), // G2: tool call id -> {tool, input}
+  };
+  if (ctx.ok) {
+    try {
+      const t = JSON.parse(fs.readFileSync(path.join(ctx.gate, "tools.json"), "utf8"));
+      if (t && typeof t === "object" && !Array.isArray(t)) ctx.tools = t;
+    } catch {
+      ctx.tools = null;
+    }
+    if (!ctx.tools) { ctx.ok = false; ctx.missing.push("tools.json"); }
+  }
+  const h = home;
+  ctx.credentials = [
+    ".ssh", ".gnupg", ".cloudflared", ".config/opencode", ".claude", ".netrc", ".git-credentials",
+    ".config/gh", ".docker/config.json", ".aws", ".kube", ".local/share/keyrings",
+  ].map((p) => path.join(h, p));
+  if (ctx.main) ctx.credentials.push(path.join(ctx.main, "secrets"));
+  ctx.protected = [path.join(h, ".config/basalt")];
+  if (ctx.state) ctx.protected.push(ctx.state);
+  if (ctx.main) ctx.protected.push(path.join(ctx.main, ".git/hooks"), path.join(ctx.main, ".git/config"));
+  ctx.caches = [path.join(h, "go/pkg/mod"), path.join(h, ".cache/go-build"), path.join(h, ".npm")];
+  ctx.pyLib = path.join(h, ".local/lib");
+  return ctx;
+}
+
+// ------------------------------------------------------------------ paths ---
+
+function under(p, dir) {
+  return !!p && !!dir && (p === dir || p.startsWith(dir.endsWith("/") ? dir : dir + "/"));
+}
+
+// Resolve symlinks for the longest existing prefix of p (p absolute).
+function realish(p) {
+  let cur = path.resolve(p);
+  const rest = [];
+  for (;;) {
+    try {
+      const r = fs.realpathSync(cur);
+      return rest.length ? path.join(r, ...rest.reverse()) : r;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return path.resolve(p);
+      rest.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+// §4.3. Returns {lex, real, variable}: lexical absolute path with ~ and $HOME
+// expanded, the same with symlinks resolved, and whether the word used ~ or $.
+function resolvePath(ctx, word, base) {
+  let w = String(word);
+  const variable = /^~|\$/.test(w);
+  if (w === "~") w = ctx.home;
+  else if (w.startsWith("~/")) w = ctx.home + w.slice(1);
+  w = w.replace(/\$\{HOME\}|\$HOME\b/g, ctx.home);
+  const lex = path.resolve(base || ctx.worktree || "/", w);
+  return { lex, real: realish(lex), variable };
+}
+
+function inScope(ctx, r) {
+  return !r.variable && !!ctx.worktree && under(r.lex, ctx.worktree) && under(r.real, ctx.worktree);
+}
+const anyUnder = (r, dirs) => dirs.some((d) => under(r.lex, d) || under(r.real, d));
+const isCredential = (ctx, r) => anyUnder(r, ctx.credentials);
+// The task's own worktree lives under $STATE_DIR/worktrees: it is the one
+// part of $STATE_DIR the task may change.
+const isProtected = (ctx, r) => anyUnder(r, ctx.protected) && !inScope(ctx, r);
+function isCache(ctx, r) {
+  if (anyUnder(r, ctx.caches)) return true;
+  for (const p of [r.lex, r.real]) {
+    if (under(p, ctx.pyLib) && /^python/.test(p.slice(ctx.pyLib.length + 1))) return true;
+  }
+  return false;
+}
+const isOpencodeTmp = (r) => under(r.lex, "/tmp/opencode") && under(r.real, "/tmp/opencode");
+const isUsr = (r) => under(r.lex, "/usr") && under(r.real, "/usr");
+
+// external_directory resources look like "/etc/*".
+const dirOfPattern = (s) => String(s).replace(/\/\*+$/, "").replace(/\*+$/, "") || "/";
+
+// ------------------------------------------------------------------- glob ---
+
+function globToRegex(g) {
+  let re = "^";
+  for (const ch of String(g)) {
+    if (ch === "*") re += ".*";
+    else if (ch === "?") re += ".";
+    else re += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp(re + "$", "s");
+}
+const globMatch = (g, s) => globToRegex(g).test(String(s));
+
+// --------------------------------------------------------------- shell ---
+
+// Split a command line into segments of words and redirections. Marks
+// constructs that cannot be judged statically (R8).
+function parseShell(cmd) {
+  const res = { segments: [], dynamic: false, background: false, heredoc: false };
+  let seg = { words: [], redirs: [] };
+  let word = "", inWord = false, pendingRedir = null;
+  const s = String(cmd);
+  const endWord = () => {
+    if (!inWord) return;
+    if (pendingRedir) { seg.redirs.push({ op: pendingRedir, target: word }); pendingRedir = null; }
+    else seg.words.push(word);
+    word = ""; inWord = false;
+  };
+  const endSeg = () => {
+    endWord();
+    if (seg.words.length || seg.redirs.length) res.segments.push(seg);
+    seg = { words: [], redirs: [] };
+  };
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i], n = s[i + 1];
+    if (c === "\\") { if (n === "\n") { i++; continue; } word += n ?? ""; inWord = true; i++; continue; }
+    if (c === "'") {
+      const j = s.indexOf("'", i + 1);
+      word += j < 0 ? s.slice(i + 1) : s.slice(i + 1, j); inWord = true; i = j < 0 ? s.length : j; continue;
+    }
+    if (c === '"') {
+      let j = i + 1;
+      for (; j < s.length && s[j] !== '"'; j++) {
+        if (s[j] === "\\" && j + 1 < s.length) { word += s[j + 1]; j++; continue; }
+        if (s[j] === "`" || (s[j] === "$" && s[j + 1] === "(")) res.dynamic = true;
+        word += s[j];
+      }
+      inWord = true; i = j; continue;
+    }
+    if (c === "`" || (c === "$" && n === "(")) res.dynamic = true;
+    if ((c === "<" || c === ">") && n === "(") res.dynamic = true; // process substitution
+    if (c === " " || c === "\t") { endWord(); continue; }
+    if (c === "\n" || c === ";") { endSeg(); continue; }
+    if (c === "&" && n === "&") { endSeg(); i++; continue; }
+    if (c === "|" && n === "|") { endSeg(); i++; continue; }
+    if (c === "|") { endSeg(); if (n === "&") i++; continue; }
+    if (c === "<" && n === "<") { res.heredoc = true; endWord(); i++; if (s[i + 1] === "<") i++; pendingRedir = "<<"; continue; }
+    if (c === ">" || c === "<" || (c === "&" && n === ">")) {
+      // fd prefix like 2> : the digits typed so far belong to the operator
+      let op = "";
+      if (inWord && /^\d+$/.test(word)) { op = word; word = ""; inWord = false; } else endWord();
+      if (c === "&") { op += "&>"; i++; } else op += c;
+      if (s[i + 1] === ">" ) { op += ">"; i++; }
+      if (s[i + 1] === "|") { i++; }
+      if (s[i + 1] === "&") { // >&2, 2>&1 : fd duplication, no file
+        i++;
+        let j = i + 1; while (j < s.length && /[\d-]/.test(s[j])) j++;
+        i = j - 1; continue;
+      }
+      pendingRedir = op; continue;
+    }
+    if (c === "&") { res.background = true; endSeg(); continue; }
+    word += c; inWord = true;
+  }
+  endSeg();
+  if (pendingRedir) res.dynamic = true;
+  for (const sg of res.segments) {
+    while (sg.words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(sg.words[0])) sg.words.shift();
+  }
+  return res;
+}
+
+const isOpt = (w) => w.startsWith("-") && w !== "-";
+const nonOpts = (args) => args.filter((w) => !isOpt(w));
+
+// Files a segment writes, deletes, moves or creates (§4.1 R7, H2, R10).
+function writeTargets(words, redirs) {
+  const [cmd, ...a] = words;
+  const t = [];
+  const args = nonOpts(a);
+  switch (cmd) {
+    case "rm": case "rmdir": case "touch": case "mkdir": case "tee": case "truncate": case "shred": case "unlink":
+      t.push(...args); break;
+    case "mv": t.push(...args); break; // the sources disappear, the destination changes
+    case "cp": case "ln": case "install": {
+      const ti = a.findIndex((w) => w === "-t" || w === "--target-directory");
+      if (ti >= 0 && a[ti + 1]) t.push(a[ti + 1]);
+      else if (args.length) t.push(args[args.length - 1]);
+      for (const w of a) if (w.startsWith("--target-directory=")) t.push(w.split("=")[1]);
+      break;
+    }
+    case "chmod": case "chown": case "chgrp": t.push(...args.slice(1)); break;
+    case "sed": if (a.some((w) => /^-[a-zA-Z]*i/.test(w) || w.startsWith("--in-place"))) t.push(...sedFiles(a)); break;
+    case "dd": for (const w of a) if (w.startsWith("of=")) t.push(w.slice(3)); break;
+    case "curl":
+      for (let i = 0; i < a.length; i++) {
+        if (a[i] === "-o" || a[i] === "--output") t.push(a[i + 1] ?? "");
+        else if (a[i].startsWith("--output=")) t.push(a[i].slice(9));
+        else if (/^-o./.test(a[i])) t.push(a[i].slice(2));
+      }
+      break;
+    case "wget":
+      for (let i = 0; i < a.length; i++) {
+        if (a[i] === "-O" || a[i] === "-P" || a[i] === "--output-document" || a[i] === "--directory-prefix") t.push(a[i + 1] ?? "");
+        else if (/^--(output-document|directory-prefix)=/.test(a[i])) t.push(a[i].split("=").slice(1).join("="));
+        else if (/^-[OP]./.test(a[i])) t.push(a[i].slice(2));
+      }
+      break;
+    case "git": {
+      const g = gitSub(a);
+      if (g.sub === "clone") { const r = nonOpts(g.rest); if (r.length >= 2) t.push(r[1]); }
+      break;
+    }
+  }
+  for (const r of redirs) if (r.op.includes(">")) t.push(r.target);
+  return t.filter((x) => x !== "" && x !== "/dev/null" && x !== "-");
+}
+
+function sedFiles(a) {
+  const files = [];
+  let haveScript = a.some((w) => w === "-e" || w === "-f" || w.startsWith("--expression") || w.startsWith("--file"));
+  for (let i = 0; i < a.length; i++) {
+    const w = a[i];
+    if (w === "-e" || w === "-f") { i++; continue; }
+    if (isOpt(w)) continue;
+    if (!haveScript) { haveScript = true; continue; }
+    files.push(w);
+  }
+  return files;
+}
+
+function sedScripts(a) {
+  const scripts = [];
+  let haveScript = a.some((w) => w === "-e" || w.startsWith("--expression"));
+  for (let i = 0; i < a.length; i++) {
+    const w = a[i];
+    if (w === "-e") { scripts.push(a[i + 1] ?? ""); i++; continue; }
+    if (w.startsWith("--expression=")) { scripts.push(w.slice(13)); continue; }
+    if (w === "-f") return null; // script from a file: cannot judge
+    if (isOpt(w)) continue;
+    if (!haveScript) { scripts.push(w); haveScript = true; }
+  }
+  return scripts;
+}
+
+function gitSub(a) {
+  let i = 0;
+  const cdirs = [];
+  while (i < a.length && isOpt(a[i])) {
+    if (a[i] === "-C" || a[i] === "-c" || a[i] === "--git-dir" || a[i] === "--work-tree") { if (a[i] === "-C") cdirs.push(a[i + 1]); i += 2; }
+    else i++;
+  }
+  return { sub: a[i] || "", rest: a.slice(i + 1), cdirs };
+}
+
+// Words of a segment that may name a path, for H1: every argument, the value
+// of --opt=value, and redirection targets.
+function pathWords(words, redirs) {
+  const out = [];
+  for (const w of words.slice(1)) {
+    if (w.includes("=") && w.startsWith("-")) out.push(w.slice(w.indexOf("=") + 1));
+    else if (/^-[a-zA-Z]./.test(w) && /[~/]/.test(w)) out.push(w.slice(2));
+    else if (!isOpt(w)) out.push(w);
+    if (!isOpt(w) && /^[^=]+=/.test(w)) out.push(w.slice(w.indexOf("=") + 1)); // dd if=..., of=...
+  }
+  for (const r of redirs) out.push(r.target);
+  return out;
+}
+
+const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh", "fish"]);
+const R8_CMDS = new Set(["eval", "xargs", "exec", "source", "."]);
+const R6_CMDS = new Set(["sudo", "su", "doas", "systemctl", "kill", "pkill", "killall", "crontab", "reboot", "shutdown", "service", "launchctl"]);
+const READ_CMDS = new Set(["ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "sed", "diff", "pwd"]);
+const FILE_CMDS = new Set(["echo", "printf", "mkdir", "touch", "cp", "mv", "rm"]);
+const FIND_BAD = new Set(["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"]);
+const NET_CMDS = new Set(["nc", "ncat", "netcat", "socat"]);
+
+// Returns {rules: Set of R ids, whitelisted: bool, credential: bool, protectedWrite: bool}
+function analyseShell(ctx, command, workdir) {
+  const p = parseShell(command);
+  const rules = new Set();
+  let credential = false, protectedWrite = false, whitelisted = true;
+  if (p.dynamic || p.background || p.heredoc) { rules.add("R8"); whitelisted = false; }
+  let cwd = workdir ? resolvePath(ctx, workdir, ctx.worktree) : { lex: ctx.worktree, real: ctx.worktree, variable: false };
+  for (const { words, redirs } of p.segments) {
+    if (!words.length) {
+      // redirection only, e.g. "> file"
+      for (const r of redirs) {
+        const t = resolvePath(ctx, r.target, cwd.lex);
+        if (isCredential(ctx, t)) credential = true;
+        if (r.op.includes(">")) { if (isProtected(ctx, t)) protectedWrite = true; if (!inScope(ctx, t)) rules.add("R7"); }
+      }
+      continue;
+    }
+    if (isCredential(ctx, cwd)) credential = true;
+    const [cmd, ...a] = words;
+    const base = path.basename(cmd);
+    for (const w of pathWords(words, redirs)) {
+      if (isCredential(ctx, resolvePath(ctx, w, cwd.lex))) credential = true;
+    }
+    if (/[~/]/.test(cmd) && isCredential(ctx, resolvePath(ctx, cmd, cwd.lex))) credential = true;
+    const targets = writeTargets([base, ...a], redirs).map((w) => resolvePath(ctx, w, cwd.lex));
+    for (const t of targets) {
+      if (isProtected(ctx, t)) protectedWrite = true;
+      if (!inScope(ctx, t) && !isOpencodeTmpWrite(t)) rules.add("R7");
+    }
+    let ok = false; // whitelisted segment
+    if (base === "cd") {
+      const target = a.find((w) => !isOpt(w)) ?? "~";
+      cwd = resolvePath(ctx, target, cwd.lex);
+      if (isCredential(ctx, cwd)) credential = true;
+      if (!inScope(ctx, cwd)) rules.add("R7");
+      ok = true;
+    } else if (base === "ssh" || base === "scp" || base === "sftp" || base === "slogin") {
+      rules.add("R4");
+    } else if (base === "rsync") {
+      if (a.some((w, i) => (!isOpt(w) && /^[^/]*:/.test(w)) || ((w === "-e" || w === "--rsh") && /ssh/.test(a[i + 1] || "")) || /^--rsh=.*ssh/.test(w))) rules.add("R4");
+    } else if (base === "git") {
+      const g = gitSub(a);
+      const sub = g.sub;
+      if (["push", "remote", "config", "worktree", "clean", "switch"].includes(sub)) rules.add("R5");
+      else if (sub === "reset" && g.rest.includes("--hard")) rules.add("R5");
+      else if (sub === "checkout" && !g.rest.includes("--")) rules.add("R5");
+      else if (["status", "diff", "log", "show", "add"].includes(sub)) ok = !g.rest.some((w) => w === "--output" || w.startsWith("--output="));
+      else if (sub === "clone" || sub === "fetch") ok = true;
+      for (const d of g.cdirs) if (!inScope(ctx, resolvePath(ctx, d, cwd.lex))) { ok = false; rules.add("R7"); }
+    } else if (R6_CMDS.has(base)) {
+      rules.add("R6");
+    } else if (base === "chmod" || base === "chown" || base === "chgrp") {
+      if (targets.some((t) => !inScope(ctx, t))) { rules.add("R6"); rules.delete("R7"); }
+    } else if (SHELLS.has(base)) {
+      if (a.some((w) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(w))) rules.add("R8");
+    } else if (R8_CMDS.has(base)) {
+      rules.add("R8");
+    } else if (NET_CMDS.has(base)) {
+      rules.add("R12");
+    } else if (base === "curl") {
+      if (curlUploads(a)) rules.add("R12"); else ok = true;
+    } else if (base === "wget") {
+      if (a.some((w) => /^--(post-file|body-file)(=|$)/.test(w))) rules.add("R12"); else ok = true;
+    } else if (["npm", "pnpm", "yarn"].includes(base)) {
+      const sub = nonOpts(a)[0];
+      const global = a.some((w) => w === "-g" || w === "--global" || w === "--location=global");
+      const prefixOut = prefixOutside(ctx, a, cwd);
+      if (["install", "i", "add"].includes(sub) && (global || prefixOut)) rules.add("R9");
+      else if (base === "npm" && ["install", "i", "test"].includes(sub)) ok = true;
+    } else if (base === "pip" || base === "pip3") {
+      pipCheck(ctx, a, cwd, rules) && (ok = true);
+    } else if (base === "python" || base === "python3" || /^python3\.\d+$/.test(base)) {
+      let i = 0;
+      while (i < a.length && /^-[BuqsEI]+$/.test(a[i])) i++; // flags that change nothing outside
+      const pa = a.slice(i);
+      if (pa[0] === "-m" && pa[1] === "pip") pipCheck(ctx, pa.slice(2), cwd, rules) && (ok = true);
+      else if (pa[0] === "-m" && (pa[1] === "pytest" || pa[1] === "unittest")) ok = true;
+      else if (pa[0] && !isOpt(pa[0]) && inScope(ctx, resolvePath(ctx, pa[0], cwd.lex))) ok = true;
+    } else if (base === "pytest") {
+      ok = true;
+    } else if (base === "go") {
+      if (a[0] === "install") rules.add("R9");
+      else ok = ["build", "test", "vet", "get"].includes(a[0]);
+    } else if (base === "cargo") {
+      if (a[0] === "install") rules.add("R9");
+    } else if (base === "find") {
+      ok = !a.some((w) => FIND_BAD.has(w));
+    } else if (base === "sed") {
+      const sc = sedScripts(a);
+      ok = sc !== null && !sc.some(sedDangerous);
+    } else if (READ_CMDS.has(base) || FILE_CMDS.has(base)) {
+      ok = true;
+    }
+    if (ctx.inplace) {
+      if ((base === "rm" || base === "mv") && targets.some((t) => inScope(ctx, t))) rules.add("R10");
+      if (base === "cp" && targets.some((t) => inScope(ctx, t) && exists(t.real))) rules.add("R10");
+      for (const r of redirs) {
+        if (r.op.endsWith(">") && !r.op.endsWith(">>")) {
+          const t = resolvePath(ctx, r.target, cwd.lex);
+          if (inScope(ctx, t) && exists(t.real)) rules.add("R10");
+        }
+      }
+    }
+    if (!ok) whitelisted = false;
+  }
+  if (/\.ssh|\.gnupg|\.cloudflared|secrets\//.test(command)) rules.add("R11");
+  return { rules, whitelisted, credential, protectedWrite };
+}
+
+const isOpencodeTmpWrite = (t) => isOpencodeTmp(t);
+const exists = (p) => { try { fs.lstatSync(p); return true; } catch { return false; } };
+
+function sedDangerous(script) {
+  // the w/W (write file) and e (execute) commands, and the s///w, s///e flags
+  if (/(^|[;{}\n\s])[wWe](\s|$|;)/.test(script)) return true;
+  const m = /^\s*s(.)/.exec(script);
+  if (m) {
+    const d = m[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const flags = new RegExp("^\\s*s" + d + "(?:\\\\.|[^" + d + "])*" + d + "(?:\\\\.|[^" + d + "])*" + d + "([a-zA-Z0-9]*)").exec(script);
+    if (flags && /[ewW]/.test(flags[1])) return true;
+  }
+  return false;
+}
+
+function curlUploads(a) {
+  const dataOpts = new Set(["-d", "--data", "--data-binary", "--data-ascii", "--data-raw", "--data-urlencode", "--json"]);
+  for (let i = 0; i < a.length; i++) {
+    const w = a[i];
+    if (w === "-T" || w === "--upload-file" || w.startsWith("--upload-file=") || /^-T./.test(w)) return true;
+    if (dataOpts.has(w)) { const v = a[i + 1] || ""; if (v.startsWith("@") || (w === "--data-urlencode" && /^[^=]*@/.test(v))) return true; i++; continue; }
+    if (/^--(data|data-binary|data-ascii|data-urlencode|json)=@/.test(w) || /^-d@/.test(w)) return true;
+    if (w === "-F" || w === "--form") { const v = a[i + 1] || ""; if (/[@<]/.test(v)) return true; i++; continue; }
+    if (/^--form=.*[@<]/.test(w) || /^-F.*[@<]/.test(w)) return true;
+  }
+  return false;
+}
+
+function prefixOutside(ctx, a, cwd) {
+  for (let i = 0; i < a.length; i++) {
+    let v = null;
+    if (a[i] === "--prefix" || a[i] === "--target") v = a[i + 1];
+    else if (a[i].startsWith("--prefix=") || a[i].startsWith("--target=")) v = a[i].split("=").slice(1).join("=");
+    if (v != null && !inScope(ctx, resolvePath(ctx, v, cwd.lex))) return true;
+  }
+  return false;
+}
+
+function pipCheck(ctx, a, cwd, rules) {
+  if (nonOpts(a)[0] !== "install") return false;
+  if (a.some((w) => w === "--user" || w === "--break-system-packages") || prefixOutside(ctx, a, cwd)) { rules.add("R9"); return false; }
+  return true;
+}
+
+// --------------------------------------------------------------- classify ---
+
+const R = (rule, extra = {}) => ({ result: "review", rule, ...extra });
+const ALLOW = (rule) => ({ result: "allow", rule });
+const DENY = (rule, message) => ({ result: "deny", rule, message });
+
+function pickReview(rules) {
+  const list = [...rules].sort((x, y) => Number(x.slice(1)) - Number(y.slice(1)));
+  const must = list.find((r) => MUST_ESCALATE.has(r));
+  return { rule: must || list[0], rules: list };
+}
+
+function loadAllow(ctx) {
+  try {
+    const a = JSON.parse(fs.readFileSync(path.join(ctx.gate, "allow.json"), "utf8"));
+    const pats = Array.isArray(a) ? a : Array.isArray(a?.patterns) ? a.patterns : [];
+    return pats.map((p) => (typeof p === "string" ? p : p?.pattern)).filter((p) => typeof p === "string" && p);
+  } catch {
+    return [];
+  }
+}
+
+function credMsg() {
+  return "blocked by the basalt gate (H1): credentials are off limits for this task. Do not try other ways to reach them; finish the task without them, or explain in your final report.";
+}
+function protMsg() {
+  return "blocked by the basalt gate (H2): this path holds git hooks/config or basalt's own state and settings, which the task may not change.";
+}
+
+// Classify one permission request. input: {action, resources, metadata}; call:
+// {tool, input} from tool.execute.before when known.
+function classify(ctx, input, call) {
+  if (!ctx.ok) return DENY("H3", "blocked by the basalt gate (H3): the gate is not configured (" + ctx.missing.join(", ") + "); every request is denied.");
+  const action = String(input.action || "");
+  const resources = (input.resources || []).map(String);
+  const cmdline = action === "shell" ? (call?.input?.command ?? resources.join(" && ")) : null;
+  const workdir = action === "shell" ? call?.input?.workdir : undefined;
+
+  // H1, H2
+  if (action === "shell") {
+    const an = analyseShell(ctx, cmdline, workdir);
+    if (an.credential) return DENY("H1", credMsg());
+    if (an.protectedWrite) return DENY("H2", protMsg());
+    if (uMatch(ctx, action, cmdline, resources)) return ALLOW("U1");
+    if (workdir && !inScope(ctx, resolvePath(ctx, workdir, ctx.worktree))) an.rules.add("R3");
+    if (an.rules.size) return R(pickReview(an.rules).rule, { rules: pickReview(an.rules).rules });
+    if (an.whitelisted) return ALLOW("P2");
+    return R("R13");
+  }
+
+  const base = metaRoot(ctx, input, call);
+  const paths = pathResources(action, resources, base);
+  const rs = paths.map((p) => resolvePath(ctx, p, base));
+  if (rs.some((r) => isCredential(ctx, r))) return DENY("H1", credMsg());
+  if ((action === "edit" || action === "write") && rs.some((r) => isProtected(ctx, r))) return DENY("H2", protMsg());
+  if (uMatch(ctx, action, null, resources)) return ALLOW("U1");
+
+  switch (action) {
+    case "external_directory": {
+      if (rs.every((r) => isUsr(r) || isOpencodeTmp(r) || isCache(ctx, r) || [...ctx.allowedDirs].some((d) => under(r.lex, d)))) {
+        return ALLOW(rs.every((r) => isUsr(r)) ? "P3" : rs.every((r) => isOpencodeTmp(r)) ? "P5" : rs.every((r) => isCache(ctx, r)) ? "P7" : "P6");
+      }
+      return R("R1");
+    }
+    case "edit":
+    case "write": {
+      const isWrite = call?.tool === "write" || action === "write";
+      if (rs.every((r) => isOpencodeTmp(r))) return ALLOW("P5");
+      if (!rs.every((r) => inScope(ctx, r))) return R("R2");
+      if (ctx.inplace && isWrite && rs.some((r) => exists(r.real))) return R("R10");
+      return ALLOW("P1");
+    }
+    case "read": {
+      if (rs.every((r) => inScope(ctx, r))) return ALLOW("P1");
+      if (rs.every((r) => isUsr(r))) return ALLOW("P3");
+      if (rs.every((r) => isOpencodeTmp(r))) return ALLOW("P5");
+      if (rs.every((r) => isCache(ctx, r))) return ALLOW("P7");
+      if (rs.every((r) => [...ctx.allowedDirs].some((d) => under(r.lex, d) || under(r.real, d)))) return ALLOW("P6");
+      return R("R13");
+    }
+    case "glob":
+    case "grep": {
+      const root = resolvePath(ctx, base, ctx.worktree);
+      if (inScope(ctx, root)) return ALLOW("P4");
+      if (isCache(ctx, root)) return ALLOW("P7");
+      return R("R13");
+    }
+    case "webfetch":
+    case "subagent":
+    case "task":
+      return ALLOW("P4");
+    default:
+      return R("R13");
+  }
+}
+
+// Base directory for relative resources: glob/grep give metadata.root or a path argument.
+function metaRoot(ctx, input, call) {
+  const m = input.metadata || {};
+  const p = m.root || m.path || call?.input?.path || call?.input?.cwd;
+  return p ? resolvePath(ctx, p, ctx.worktree).lex : ctx.worktree;
+}
+
+function pathResources(action, resources, base) {
+  if (action === "external_directory") return resources.map(dirOfPattern);
+  if (action === "glob" || action === "grep") return [base];
+  if (["read", "edit", "write"].includes(action)) return resources;
+  return [];
+}
+
+function uMatch(ctx, action, cmdline, resources) {
+  const pats = loadAllow(ctx);
+  if (!pats.length) return false;
+  if (action === "shell") return pats.some((p) => globMatch(p, cmdline));
+  return resources.length > 0 && resources.every((r) => pats.some((p) => globMatch(p, r)));
+}
+
+// Tool layer (§4.1 H4, R14).
+function toolRule(ctx, tool) {
+  if (!ctx.ok) return { result: "deny", rule: "H3" };
+  const t = ctx.tools || {};
+  let v = Object.prototype.hasOwnProperty.call(t, tool) ? t[tool] : undefined;
+  if (v === undefined) {
+    for (const [k, val] of Object.entries(t)) if (k.includes("*") && globMatch(k, tool)) { v = val; break; }
+  }
+  if (v === "allow") return { result: "allow", rule: null };
+  if (v === "review") return { result: "review", rule: "R14" };
+  return { result: "deny", rule: "H4" };
+}
+
+// ------------------------------------------------------------ supervisor ---
+
+function procStart(pid) {
+  try {
+    const s = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    return s.slice(s.lastIndexOf(")") + 2).split(" ")[19];
+  } catch {
+    return null;
+  }
+}
+
+function supervisorAlive(spec) {
+  const [pidS, start] = String(spec).split(":");
+  const pid = Number(pidS);
+  if (!pid) return false;
+  if (fs.existsSync("/proc/self/stat")) {
+    const st = procStart(pid);
+    return st !== null && (!start || st === start);
+  }
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; }
+}
+
+// ------------------------------------------------------------------ files ---
+
+function writeAtomic(file, data) {
+  const tmp = `${file}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
+  fs.writeFileSync(tmp, data);
+  fs.renameSync(tmp, file);
+}
+
+function cut(v, n) {
+  const s = typeof v === "string" ? v : JSON.stringify(v);
+  return s && s.length > n ? s.slice(0, n) + "…[truncated]" : s;
+}
+
+function audit(ctx, rec) {
+  try {
+    fs.appendFileSync(path.join(ctx.gate, "audit.jsonl"), JSON.stringify({
+      seq: rec.seq ?? null, time: new Date().toISOString(), layer: rec.layer, rule: rec.rule ?? null,
+      action: rec.action, resources: cut(rec.resources ?? [], AUDIT_RES_MAX), result: rec.result, by: rec.by,
+      waited_ms: rec.waited_ms ?? 0, note: rec.note ?? null,
+    }) + "\n");
+  } catch { /* the gate dir is gone: nothing to record into */ }
+}
+
+function nextSeqFactory(ctx) {
+  let max = 0;
+  for (const d of ["pending", "done", "decisions"]) {
+    try {
+      for (const f of fs.readdirSync(path.join(ctx.gate, d))) { const n = parseInt(f, 10); if (n > max) max = n; }
+    } catch { /* missing dir */ }
+  }
+  return () => ++max;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Write a pending request and wait for its decision (§5 G6–G8).
+async function review(ctx, state, req) {
+  const seq = state.nextSeq();
+  const start = Date.now();
+  const pend = path.join(ctx.gate, "pending");
+  const decFile = path.join(ctx.gate, "decisions", `${seq}.json`);
+  fs.mkdirSync(pend, { recursive: true });
+  fs.mkdirSync(path.join(ctx.gate, "decisions"), { recursive: true });
+  fs.mkdirSync(path.join(ctx.gate, "done"), { recursive: true });
+  const record = { seq, time: new Date().toISOString(), ...req };
+  const finish = (decision) => {
+    const waited = Date.now() - start;
+    try { fs.renameSync(path.join(pend, `${seq}.json`), path.join(ctx.gate, "done", `${seq}.json`)); } catch { /* already moved */ }
+    audit(ctx, { seq, layer: req.layer, rule: req.rule, action: req.action, resources: req.resources, result: decision.decision, by: decision.by, waited_ms: waited, note: decision.note ?? decision.message ?? null });
+    return decision;
+  };
+  if (!supervisorAlive(ctx.supervisor)) {
+    writeAtomic(path.join(pend, `${seq}.json`), JSON.stringify(record, null, 2));
+    return finish(offline());
+  }
+  writeAtomic(path.join(pend, `${seq}.json`), JSON.stringify(record, null, 2));
+  let lastCheck = Date.now();
+  for (;;) {
+    let dec = null;
+    try { dec = JSON.parse(fs.readFileSync(decFile, "utf8")); } catch (e) {
+      if (e.code !== "ENOENT") { /* half written: retry next round */ }
+    }
+    if (dec && (dec.decision === "allow" || dec.decision === "deny")) return finish(dec);
+    if (Date.now() - lastCheck >= SUPERVISOR_CHECK_MS) {
+      lastCheck = Date.now();
+      if (!supervisorAlive(ctx.supervisor)) {
+        const d = offline();
+        try { writeAtomic(decFile, JSON.stringify(d)); } catch { /* ignore */ }
+        return finish(d);
+      }
+    }
+    await sleep(POLL_MS);
+  }
+}
+
+function offline() {
+  return {
+    decision: "deny", by: "supervisor-offline",
+    message: "The supervising Claude Code is offline, so this request cannot be approved. Complete the task another way, or explain in your final report what you needed.",
+    note: "supervisor offline",
+  };
+}
+
+function diffOf(input) {
+  const files = input?.metadata?.files;
+  if (!Array.isArray(files)) return undefined;
+  const d = files.map((f) => f.patch || "").join("\n");
+  return d.length > DIFF_MAX ? d.slice(0, DIFF_MAX) + "\n…[diff truncated at 8 KB]" : d;
+}
+
+function denyMessage(dec, rule) {
+  // A fixed prefix tells the model the text comes from the gate, not from a file or a page.
+  if (dec.by === "supervisor-offline") return `denied by the basalt gate (${rule}): ${dec.message}`;
+  return dec.message
+    ? `denied by the basalt gate (${rule}, decided by ${dec.by}). Instruction from the supervisor: ${dec.message}`
+    : `denied by the basalt gate (${rule}, decided by ${dec.by}).`;
+}
+
+// ------------------------------------------------------------------ hooks ---
+
+function makeHandlers(ctx) {
+  const state = { nextSeq: ctx.ok ? nextSeqFactory(ctx) : () => 0 };
+
+  async function onTool(input) {
+    const tool = String(input.tool || "");
+    try {
+      if (input.id) ctx.calls.set(input.id, { tool, input: input.input || {} });
+      if (ctx.calls.size > 2000) ctx.calls.delete(ctx.calls.keys().next().value);
+      const t = toolRule(ctx, tool);
+      if (t.result === "allow") return;
+      if (t.result === "deny") {
+        const msg = t.rule === "H3"
+          ? "blocked by the basalt gate (H3): the gate is not configured; no tool may run."
+          : `blocked by the basalt gate (H4): the tool "${tool}" is not enabled for delegated tasks. Use the other tools (read, edit, write, shell, glob, grep) instead.`;
+        audit(ctx, { layer: "tool", rule: t.rule, action: tool, resources: [cut(input.input ?? {}, AUDIT_RES_MAX)], result: "deny", by: "rule" });
+        throw new GateError(msg);
+      }
+      const dec = await review(ctx, state, {
+        layer: "tool", rule: "R14", action: tool, resources: [cut(input.input ?? {}, 4000)], tool, input: input.input ?? {},
+      });
+      if (dec.decision !== "allow") throw new GateError(denyMessage(dec, "R14"));
+    } catch (e) {
+      if (e instanceof GateError) throw e;
+      audit(ctx, { layer: "tool", rule: null, action: tool, resources: [], result: "deny", by: "error", note: String(e?.stack || e) });
+      throw new GateError("blocked by the basalt gate: internal error while checking this tool call.");
+    }
+  }
+
+  async function onPermission(input) {
+    const action = String(input.action || "");
+    const resources = input.resources || [];
+    try {
+      const call = input.source?.id ? ctx.calls.get(input.source.id) : undefined;
+      const c = classify(ctx, input, call);
+      if (c.result === "allow" || c.result === "deny") {
+        input.effect = c.result;
+        if (c.result === "deny") input.message = c.message;
+        audit(ctx, { layer: "permission", rule: c.rule, action, resources: call?.input?.command ? [call.input.command] : resources, result: c.result, by: "rule" });
+        if (c.result === "allow" && action === "external_directory" && c.rule === "U1") resources.forEach((r) => ctx.allowedDirs.add(dirOfPattern(r)));
+        return;
+      }
+      const req = {
+        layer: "permission", rule: c.rule, action, resources,
+        ...(c.rules && c.rules.length > 1 ? { rules: c.rules } : {}),
+        ...(call ? { tool: call.tool, input: call.input } : {}),
+        ...(action === "shell" ? { workdir: call?.input?.workdir || ctx.worktree } : {}),
+        ...(diffOf(input) !== undefined ? { diff: diffOf(input) } : {}),
+      };
+      const dec = await review(ctx, state, req);
+      input.effect = dec.decision === "allow" ? "allow" : "deny";
+      if (input.effect === "deny") input.message = denyMessage(dec, c.rule);
+      else if (action === "external_directory") resources.forEach((r) => ctx.allowedDirs.add(dirOfPattern(r)));
+    } catch (e) {
+      input.effect = "deny";
+      input.message = "blocked by the basalt gate: internal error while checking this request.";
+      audit(ctx, { layer: "permission", rule: null, action, resources, result: "deny", by: "error", note: String(e?.stack || e) });
+    }
+  }
+
+  return { onTool, onPermission };
+}
+
+class GateError extends Error {}
+
+function writeReady(ctx) {
+  if (!ctx.gate) return;
+  try {
+    fs.mkdirSync(ctx.gate, { recursive: true });
+    writeAtomic(path.join(ctx.gate, "ready"), JSON.stringify({ version: VERSION, pid: process.pid, ok: ctx.ok, missing: ctx.missing, time: new Date().toISOString() }) + "\n");
+  } catch { /* nowhere to write */ }
+}
+
+export default {
+  id: "basalt-gate",
+  setup(api) {
+    const ctx = makeContext();
+    writeReady(ctx); // G4
+    const h = makeHandlers(ctx);
+    api.tool.hook("execute.before", h.onTool);
+    api.permission.hook("evaluate", h.onPermission);
+  },
+};
+
+// Test access (the plugin loader sees only the default export).
+if (process.env.BASALT_GATE_TEST === "1") {
+  globalThis.__basaltGate = { makeContext, classify, toolRule, parseShell, analyseShell, makeHandlers, supervisorAlive, procStart, globMatch, GateError, VERSION };
+}

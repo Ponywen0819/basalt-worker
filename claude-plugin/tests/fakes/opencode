@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Fake opencode for dispatch tests: '--version' answers v2; 'run' loads the real
+# gate plugin from $OPENCODE_CONFIG_DIR into a fake plugin API and replays the
+# steps in $FAKE_SCENARIO (see fake-driver.js).
+here=$(cd "$(dirname "$0")" && pwd)
+real=${FAKE_REAL_OPENCODE:-$HOME/.opencode/bin/opencode}
+case "${1:-}" in
+  --version) echo "opencode v2.5.1"; exit 0 ;;
+  run) BUN_BE_BUN=1 exec "$real" run "$here/fake-driver.js" ;;
+  *) echo "fake opencode: unsupported $*" >&2; exit 2 ;;
+esac

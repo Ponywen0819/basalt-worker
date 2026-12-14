@@ -44,6 +44,8 @@ rc=$?
 case $rc in
   0)
     echo "basalt delegation is available (${out##*$'\n'}). Use the basalt:delegate skill to hand well-scoped tasks to opencode (Qwen4-35B-A3B); review its worktree before applying."
+    # B7: tasks left from an earlier session, and requests waiting for the user
+    python3 -I "$(dirname "$0")/../lib/gatectl.py" session-info 2>/dev/null || true
     ;;
   2)
     tell_both "basalt plugin: Access login needed. Run 'basalt-connect login' in a terminal, then start a new session or run /basalt:status." \

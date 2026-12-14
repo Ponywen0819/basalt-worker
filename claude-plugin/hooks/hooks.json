@@ -1,5 +1,5 @@
 {
-  "description": "Bring up the basalt forwarder when a session starts; never blocks startup.",
+  "description": "Bring up the basalt forwarder when a session starts (never blocks startup); before Claude ends a turn, make sure running basalt tasks are waited on and escalated requests are handled.",
   "hooks": {
     "SessionStart": [
       {
@@ -9,6 +9,17 @@
             "type": "command",
             "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.sh\"",
             "timeout": 20
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 -I \"${CLAUDE_PLUGIN_ROOT}/lib/gatectl.py\" stop-hook",
+            "timeout": 15
           }
         ]
       }

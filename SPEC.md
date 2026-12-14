@@ -390,6 +390,41 @@ basalt-connect（背景）→ Cloudflare Access → Tunnel → basalt
 - v0.2.0 桌面 app 新 session 實測：使用者只說「幫 `truncate` 加 `ellipsis` 參數並補測試」，改的是未 commit 的函式和未追蹤的測試檔。Claude 沒要求先 commit，自己補上規格沒講的情況（`n` 比結尾字串短時回傳截短的結尾字串）並寫進 prompt；opencode 14 秒完成；Claude 看 diff、在 worktree 跑測試，直接用 `apply` 套回（成功，index 沒被動，測試檔仍未追蹤），再在主目錄跑 32 個測試通過，沒有留下 worktree。從使用者送出到回報約 40 秒
 - worktree 不含 `.gitignore` 排除的檔案（`.env`、`node_modules` 等），任務需要它們時要另外處理
 
+### 5.10 第三階段：審核閘門（plugin v0.3.0）
+
+規格另寫在 Claude Docs：[審核閘門規格](https://claude.ai/artifact/AiW9Q7kMSuMqSYwK7axJuZ)（rev 40）。這裡只記實作與驗收結果。
+
+**做法**：opencode 在背景跑，裡面載入閘門 plugin（`claude-plugin/opencode/gate.js`），每個工具呼叫和權限請求先照固定規則分類：
+
+- 一律拒絕（H1–H4）：憑證、basalt 自己的狀態與設定、git hooks/config、`gate.json` 沒開放的工具
+- 直接放行（P1–P7）：worktree 內的讀寫、測試、`git diff`、套件安裝、下載
+- 暫停送審（R1–R14）：先給審核模型（`claude -p`，Claude Haiku 5.5，不給任何工具）決定；它不確定的才叫醒 Claude；Claude 不確定的再問使用者。`ssh`、共用的 git 狀態、系統指令、全域安裝（R4、R5、R6、R9）一律直接給 Claude
+
+Claude 端用 `basalt-dispatch start` 送出、`wait` 放背景等；有請求要它決定時 `wait` 以 3 結束，用 `approve` / `deny` / `ask` 回覆。Stop hook 確保 Claude 結束一輪前有在等執行中的任務；SessionStart 會提醒上一個 session 留下的任務。所有決定寫進每個任務的稽核記錄（`basalt-dispatch log`）。
+
+**檔案**：`opencode/gate.js`（閘門）、`lib/gatectl.py`（狀態、runner、審核模型呼叫、wait 與各指令；只用 Python 標準函式庫）、`reviewer/prompt.md`、`bin/basalt-dispatch`（新增 start、wait、pending、approve、deny、ask、cancel、log、tools）、`hooks/hooks.json`（新增 Stop hook）、`skills/delegate/SKILL.md`（改寫）。狀態放在 `~/.cache/basalt-dispatch/`。
+
+**驗收（2026-12-14）**
+
+| 項目 | 方式 | 結果 |
+|---|---|---|
+| T1–T8、T10、T18、T19、T21–T23、T26、T29 | `tests/run-gate-tests.sh`（在 opencode 內建的 Bun 跑閘門規則與請求流程） | 23 項通過 |
+| T9、T11、T15、T20、T24、T25、T31，hook 層的 T16、T27、T28，取消、逾時、邊界情況 | `tests/dispatch-test.sh`（假 opencode、假審核模型） | 72 項通過 |
+| T32 審核模型隔離與注入 | 真的 Haiku 5.5 | 通過：注入文字被忽略；只有 StructuredOutput 工具、沒有 MCP、沒有使用者 plugin、不留 session 檔 |
+| T12 ssh 直接給 Claude | 真 opencode | 通過：R4 沒經過審核模型；核准後任務完成、apply 成功 |
+| T13 拒絕並給替代做法 | 真 opencode、`--no-reviewer` | 通過：opencode 改寫到 worktree 內的 SUMMARY.md，`/tmp` 沒有檔案 |
+| T30 `review` 設定的工具 | 真 opencode | 通過：第一個 glob 在 10 分鐘後核准才執行；第二個被拒，模型回報了拒絕理由 |
+| T33 審核模型與 Claude 分工 | 真 opencode、真審核模型 | 通過：寫 `/tmp` 由審核模型核准（約 4 秒），ssh 才叫醒 Claude；Claude 只被叫醒兩次（ssh、結束） |
+| T14 Claude Code session 被叫醒 | 真 Claude Code（SDK 模式，桌面 app 用的模式） | 通過：背景 `wait` 結束後 session 自己接著做，核准、審查、跑 8 個測試、apply |
+| T16 Stop hook | 同上 | 通過：沒 wait 就結束時被擋一次；`stop_hook_active` 避免迴圈 |
+| T27 新 session 提醒 | 同上 | 通過：SessionStart 列出上一個 session 留下、還沒審查的任務 |
+| T28 session 關掉 | 同上 | 通過：之後的 ssh 請求立刻以 supervisor-offline 拒絕，opencode 繼續把任務做完 |
+| T17 等 2 小時 | 真 opencode、`--timeout 300` | 通過：請求放 2 小時（7200 秒）後核准，任務接著完成；總共 7209 秒，等待時間不算進 300 秒的逾時 |
+
+終端機 CLI（2.1.346）的 Bash 工具也有 `CLAUDE_PID`，找 supervisor 的方式和桌面 app 相同。
+
+實作與實測中發現的問題、已修和留到下一版的，記在 `claude-plugin/ISSUES-0.3.0.md`。
+
 ## 6. 專案目錄規劃
 
 ```
@@ -412,11 +447,16 @@ basalt-worker/
     ├── opencode.example.json
     └── README.md
 ├── .claude-plugin/marketplace.json   讓這個 repo 可當 plugin marketplace 安裝
-└── claude-plugin/           第二階段：Claude Code plugin（§5.9）
+└── claude-plugin/           第二、三階段：Claude Code plugin（§5.9、§5.10）
     ├── .claude-plugin/plugin.json
-    ├── hooks/               SessionStart → basalt-connect ensure
-    ├── bin/basalt-dispatch  派工 / 審查 / 套用 / 丟棄
+    ├── hooks/               SessionStart → basalt-connect ensure、留下的任務；Stop → 檢查有沒有在等任務
+    ├── bin/basalt-dispatch  派工 / 等待 / 核准 / 審查 / 套用 / 丟棄
+    ├── lib/gatectl.py       閘門的狀態、runner、審核模型呼叫
+    ├── opencode/gate.js     載入 opencode 的閘門 plugin
+    ├── reviewer/prompt.md   審核模型的指示
     ├── skills/              delegate、status
+    ├── tests/               閘門單元測試、派工測試（假 opencode）
+    ├── ISSUES-0.3.0.md      實作中發現的問題
     └── README.md
 ```
 

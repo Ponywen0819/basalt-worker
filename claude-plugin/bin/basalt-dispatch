@@ -1,29 +1,42 @@
 #!/usr/bin/env bash
 # basalt-dispatch: hand one task to opencode (model on the basalt server) in an
-# isolated git worktree, then let the caller review, apply or discard it.
+# isolated git worktree, with an approval gate (approval-gate spec §6); then let
+# the caller review, apply or discard the result.
 #
-#   basalt-dispatch run [--title T] [--timeout SEC] [--from-head] [--in-place] [PROMPT...]
-#       PROMPT from the arguments, or from stdin when none are given.
-#       The worktree starts from the checkout as it is now: uncommitted and
-#       untracked (not ignored) files included. --from-head starts from HEAD.
-#   basalt-dispatch diff    WORKTREE    status and full diff (incl. new files)
-#   basalt-dispatch apply   WORKTREE    copy the changes into the main checkout, remove the worktree
-#   basalt-dispatch discard WORKTREE    remove the worktree and its changes
-#   basalt-dispatch list                opencode worktrees of this repository
-#   basalt-dispatch status              basalt-connect status + task worktrees
+#   basalt-dispatch start [--title T] [--timeout SEC] [--from-head] [--in-place] [--no-reviewer] [PROMPT...]
+#       Start a task in the background and print its task ID. PROMPT from the
+#       arguments, or from stdin when none are given. The worktree starts from
+#       the checkout as it is now (uncommitted and untracked files included);
+#       --from-head starts from HEAD. Exit 5 when another task is running.
+#   basalt-dispatch wait TASK        block until a request needs Claude (exit 3) or the task ends (0 done, 1 failed)
+#   basalt-dispatch pending TASK     open requests and their state
+#   basalt-dispatch approve TASK SEQ --note WHY [--by user] [--pattern GLOB]
+#   basalt-dispatch deny TASK SEQ [--by user] MESSAGE
+#   basalt-dispatch ask TASK SEQ --note WHY      mark a request as waiting for the user
+#   basalt-dispatch cancel TASK      stop opencode; the worktree is kept
+#   basalt-dispatch log TASK         audit summary, reviewer judgments, opencode output
+#   basalt-dispatch tools [--since 7d]   tools blocked by the gate (H4)
+#   basalt-dispatch diff    TASK|WORKTREE   status and full diff (incl. new files)
+#   basalt-dispatch apply   TASK|WORKTREE   copy the changes into the main checkout, remove the worktree
+#   basalt-dispatch discard TASK|WORKTREE   remove the worktree and its changes
+#   basalt-dispatch list             opencode worktrees of this repository
+#   basalt-dispatch status           basalt-connect status + running tasks
 #
 # Environment: BASALT_MODEL (default basalt/Qwen4-35B-A3B), OPENCODE_BIN,
-# BASALT_DISPATCH_TIMEOUT (seconds, default 1800).
+# BASALT_DISPATCH_TIMEOUT (seconds, default 1800), BASALT_CLAUDE_BIN (reviewer),
+# BASALT_STATE_DIR (default ~/.cache/basalt-dispatch).
 #
-# One task at a time: basalt serves one request at a time, so a second
-# dispatch waits for the first (lock in $TMPDIR).
+# One task at a time: basalt serves one request at a time.
 
 set -uo pipefail
 
 MODEL=${BASALT_MODEL:-basalt/Qwen4-35B-A3B}
 TIMEOUT=${BASALT_DISPATCH_TIMEOUT:-1800}
-STATE_DIR=${CLAUDE_PLUGIN_DATA:-${XDG_CACHE_HOME:-$HOME/.cache}/basalt-dispatch}
-LOCK_DIR="${TMPDIR:-/tmp}/basalt-dispatch-$(id -u).lock"
+STATE_DIR=${BASALT_STATE_DIR:-$HOME/.cache/basalt-dispatch}
+export BASALT_STATE_DIR=$STATE_DIR
+HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+GATECTL="$HERE/../lib/gatectl.py"
+gatectl() { python3 -I "$GATECTL" "$@"; }
 
 die() { echo "basalt-dispatch: $*" >&2; exit 1; }
 
@@ -65,22 +78,6 @@ check_worktree() {
   echo "$real"
 }
 
-acquire_lock() {
-  local waited=0
-  while ! mkdir "$LOCK_DIR" 2>/dev/null; do
-    local holder
-    holder=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
-    if [[ -n "$holder" ]] && ! kill -0 "$holder" 2>/dev/null; then
-      rm -rf "$LOCK_DIR"; continue          # stale lock from a dead dispatch
-    fi
-    (( waited == 0 )) && echo "basalt-dispatch: another task is running (pid ${holder:-?}); waiting ..." >&2
-    sleep 2; waited=$((waited + 2))
-    (( waited < TIMEOUT )) || die "gave up waiting for the other task after ${TIMEOUT}s"
-  done
-  echo $$ > "$LOCK_DIR/pid"
-  trap 'rm -rf "$LOCK_DIR"' EXIT
-}
-
 show_changes() { # worktree
   local wt=$1
   git -C "$wt" add -A -N . >/dev/null 2>&1   # make new files visible to diff
@@ -107,14 +104,15 @@ snapshot_commit() {
     git commit-tree "$tree" -p "$head" -m "basalt-dispatch snapshot of uncommitted changes"
 }
 
-cmd_run() {
-  local title="" in_place=0 from_head=0 prompt
+cmd_start() {
+  local title="" in_place=0 from_head=0 no_reviewer=0 prompt
   while (( $# )); do
     case $1 in
       --title) title=${2:?--title needs a value}; shift 2 ;;
       --timeout) TIMEOUT=${2:?--timeout needs a value}; shift 2 ;;
       --in-place) in_place=1; shift ;;
       --from-head) from_head=1; shift ;;
+      --no-reviewer) no_reviewer=1; shift ;;
       --) shift; break ;;
       -*) die "unknown option $1" ;;
       *) break ;;
@@ -122,9 +120,11 @@ cmd_run() {
   done
   if (( $# )); then prompt="$*"; else prompt=$(cat); fi
   [[ -n "${prompt//[[:space:]]/}" ]] || die "empty prompt"
+  [[ "$TIMEOUT" =~ ^[0-9]+$ ]] || die "--timeout takes seconds"
 
-  local oc root
-  oc=$(find_opencode)
+  local sup root=""
+  local pre=(precheck); (( no_reviewer )) && pre+=(--no-reviewer)
+  sup=$(gatectl "${pre[@]}") || exit 1
   if (( in_place == 0 )); then
     root=$(main_root) || die "not a git repository; use --in-place to let opencode edit the current directory directly"
     cd "$root" || exit 1
@@ -137,56 +137,65 @@ cmd_run() {
   bc=$(find_basalt_connect) || exit 1
   "$bc" ensure >/dev/null || die "basalt-connect ensure failed (login needed? run: basalt-connect login)"
 
-  acquire_lock
-  mkdir -p "$STATE_DIR/logs"
-  local stamp log out
+  local stamp name id
   stamp=$(date +%Y%m%d-%H%M%S)
-  log="$STATE_DIR/logs/$stamp.log"
-  out="$STATE_DIR/logs/$stamp.answer"
-  [[ -n "$title" ]] || title="basalt-dispatch $stamp"
+  if (( in_place )); then name=$(basename "$PWD"); else name=$(basename "$root"); fi
+  id="$name-$stamp-$$"
+  gatectl reserve "$id" "$$"
+  local rc=$?
+  (( rc == 0 )) || exit "$rc"
+  trap 'gatectl release "$id"' EXIT
 
   # The task worktree is created here rather than with opencode's --worktree,
   # which always starts from HEAD. Its HEAD is the base (a snapshot commit when
   # the checkout is dirty), so 'diff HEAD' shows only opencode's changes.
-  local wt="" base
+  local wt base=""
   if (( in_place == 0 )); then
     if (( from_head )); then base=$(git rev-parse --verify -q HEAD) || die "the repository has no commits yet"
     else base=$(snapshot_commit) || exit 1; fi
-    wt="$STATE_DIR/worktrees/$(basename "$root")-$stamp-$$"
+    wt="$STATE_DIR/worktrees/$id"
     mkdir -p "$STATE_DIR/worktrees"
     git worktree add -q --detach "$wt" "$base" || die "could not create the task worktree"
     [[ "$base" == "$(git rev-parse HEAD)" ]] || echo "note: the worktree includes the checkout's uncommitted changes." >&2
-    cd "$wt" || exit 1
+    wt=$(cd "$wt" && pwd -P)
+  else
+    wt=$(pwd -P); root=$(main_root 2>/dev/null || pwd -P)
   fi
+  [[ -n "$title" ]] || title="basalt-dispatch $id"
 
-  local args=(run --standalone --archived --auto --model "$MODEL" --title "$title")
-
-  local tmo=()
-  command -v timeout >/dev/null 2>&1 && tmo=(timeout --kill-after=10 "$TIMEOUT")
-
-  local start rc
-  start=$(date +%s)
-  ${tmo[@]+"${tmo[@]}"} "$oc" "${args[@]}" -- "$prompt" >"$out" 2>"$log" </dev/null
+  local pf
+  pf=$(mktemp); printf '%s' "$prompt" > "$pf"
+  local la=(launch --id "$id" --worktree "$wt" --main "$root" --prompt-file "$pf" --title "$title"
+            --timeout "$TIMEOUT" --supervisor "$sup" --base "$base")
+  (( in_place )) && la+=(--in-place)
+  (( no_reviewer )) && la+=(--no-reviewer)
+  gatectl "${la[@]}"
   rc=$?
-  local secs=$(( $(date +%s) - start ))
-
-  echo "=== basalt-dispatch: opencode exit $rc after ${secs}s (model $MODEL)"
-  (( rc == 124 )) && echo "=== timed out after ${TIMEOUT}s"
-  [[ -n "$wt" ]] && echo "=== worktree: $wt"
-  echo "=== progress log: $log"
-  echo "=== opencode's answer:"
-  sed 's/\x1b\[[0-9;]*m//g' "$out"
-  echo
-  if [[ -n "$wt" && -d "$wt" ]]; then
-    show_changes "$wt"
-    echo "=== next: review with 'basalt-dispatch diff $wt', then 'basalt-dispatch apply $wt' or 'basalt-dispatch discard $wt'"
-  fi
+  rm -f "$pf"
+  trap - EXIT     # the runner holds the lock now; it releases it when opencode ends
   return "$rc"
+}
+
+# A task ID or a worktree path -> the worktree path.
+task_worktree() {
+  local arg=$1
+  if [[ -d "$arg" ]]; then echo "$arg"; return; fi
+  gatectl resolve "$arg"
+}
+
+# Work from the main checkout the worktree belongs to, wherever we were called
+# from; check_worktree then still refuses the main checkout itself.
+enter_repo_of() {
+  local common
+  common=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || die "$1 is not inside a git repository"
+  cd "$(dirname "$common")" || exit 1
 }
 
 cmd_diff() {
   local wt
-  wt=$(check_worktree "${1:?usage: basalt-dispatch diff WORKTREE}") || exit 1
+  wt=$(task_worktree "${1:?usage: basalt-dispatch diff TASK|WORKTREE}") || exit 1
+  enter_repo_of "$wt"
+  wt=$(check_worktree "$wt") || exit 1
   show_changes "$wt"
   echo "--- diff:"
   git -C "$wt" diff HEAD
@@ -194,7 +203,9 @@ cmd_diff() {
 
 cmd_apply() {
   local wt root patch
-  wt=$(check_worktree "${1:?usage: basalt-dispatch apply WORKTREE}") || exit 1
+  wt=$(task_worktree "${1:?usage: basalt-dispatch apply TASK|WORKTREE}") || exit 1
+  enter_repo_of "$wt"
+  wt=$(check_worktree "$wt") || exit 1
   root=$(main_root)
   git -C "$wt" add -A
   patch=$(mktemp)
@@ -220,6 +231,7 @@ cmd_apply() {
   fi
   rm -f "$patch"
   remove_worktree "$root" "$wt"
+  gatectl mark "$wt" applied 2>/dev/null || true
   echo "Applied changes from $wt to $root (not committed) and removed the worktree."
   git -C "$root" status --short
 }
@@ -263,8 +275,11 @@ remove_worktree() { # root worktree
 
 cmd_discard() {
   local wt root
-  wt=$(check_worktree "${1:?usage: basalt-dispatch discard WORKTREE}") || exit 1
+  wt=$(task_worktree "${1:?usage: basalt-dispatch discard TASK|WORKTREE}") || exit 1
+  enter_repo_of "$wt"
+  wt=$(check_worktree "$wt") || exit 1
   root=$(main_root)
+  gatectl mark "$wt" discarded 2>/dev/null || true
   remove_worktree "$root" "$wt"
   echo "Discarded $wt."
 }
@@ -279,6 +294,8 @@ cmd_status() {
   local bc
   bc=$(find_basalt_connect) || exit 1
   "$bc" status
+  echo "tasks:"
+  gatectl status
   if main_root >/dev/null 2>&1; then
     echo "task worktrees:"
     cmd_list | sed 's/^/  /'
@@ -286,12 +303,14 @@ cmd_status() {
 }
 
 case "${1:-}" in
-  run) shift; cmd_run "$@" ;;
+  start) shift; cmd_start "$@" ;;
+  run) echo "basalt-dispatch: 'run' was removed in 0.3.0; use 'start' and then 'wait' (in the background)." >&2; exit 2 ;;
+  wait|pending|approve|deny|ask|cancel|log|tools) gatectl "$@" ;;
   diff) shift; cmd_diff "$@" ;;
   apply) shift; cmd_apply "$@" ;;
   discard) shift; cmd_discard "$@" ;;
   list) shift; cmd_list ;;
   status) shift; cmd_status ;;
-  -h|--help|help|"") sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//' ;;
+  -h|--help|help|"") sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) die "unknown command $1 (try --help)" ;;
 esac

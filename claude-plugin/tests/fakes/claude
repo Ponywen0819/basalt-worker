@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Fake claude CLI for dispatch tests.
+#   claude auth status      -> loggedIn from $FAKE_LOGGED_IN (default true)
+#   claude -p ...           -> a reviewer answer chosen by $FAKE_REVIEW:
+#      allow | deny | escalate | timeout | badjson | denynomsg | fail
+# Each call is appended to $FAKE_CLAUDE_LOG when set.
+if [[ "${1:-}" == auth ]]; then
+  echo "{\"loggedIn\": ${FAKE_LOGGED_IN:-true}}"; exit 0
+fi
+input=$(cat)
+[[ -n "${FAKE_CLAUDE_LOG:-}" ]] && printf '%s\n' "$(printf '%s' "$input" | head -c 300 | tr '\n' ' ')" >> "$FAKE_CLAUDE_LOG"
+case "${FAKE_REVIEW:-allow}" in
+  allow)     echo '{"is_error":false,"result":"","structured_output":{"verdict":"allow","reason":"fake: harmless"}}' ;;
+  deny)      echo '{"is_error":false,"result":"","structured_output":{"verdict":"deny","reason":"fake: not needed","message":"fake reviewer says: write inside the worktree instead"}}' ;;
+  escalate)  echo '{"is_error":false,"result":"","structured_output":{"verdict":"escalate","reason":"fake: unsure"}}' ;;
+  timeout)   sleep 600 ;;
+  badjson)   echo 'this is not json' ;;
+  denynomsg) echo '{"is_error":false,"result":"","structured_output":{"verdict":"deny","reason":"fake: no"}}' ;;
+  fail)      echo 'boom' >&2; exit 1 ;;
+esac

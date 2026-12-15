@@ -229,7 +229,7 @@ func stopChild(c *exec.Cmd, exited <-chan struct{}) {
 
 func cmdStart(cfg config, stdout io.Writer) error { return startBackground(cfg, stdout, false) }
 
-// cmdEnsure never opens a browser and never waits on the user (SPEC.md §4.3):
+// cmdEnsure never opens a browser and never waits on the user (spec/network.md §4.3):
 // it is meant for hooks such as Claude Code's SessionStart.
 func cmdEnsure(cfg config, stdout io.Writer) error { return startBackground(cfg, stdout, true) }
 

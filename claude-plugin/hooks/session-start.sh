@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SessionStart hook (SPEC.md §6.8.4): run `basalt-connect ensure` so the local
+# SessionStart hook (spec/dispatch.md §11): run `basalt-connect ensure` so the local
 # forwarder is up, and tell Claude whether delegation to opencode is available.
 #
 # Never fails the session: always exits 0. Plain stdout becomes context for

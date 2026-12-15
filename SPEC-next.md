@@ -10,7 +10,7 @@
 
 - opencode 在 client 端送出請求時帶上 API key（basalt-connect 只轉送 TCP），所以 key 檔一定在 client 上。`client/README.md` 指定的位置是 `~/.config/basalt-connect/api-key`。
 - 這個檔不會出現在 worktree 裡，但目前也不在 H1 清單：讀它會落到 R13，由審核者判斷，而不是直接拒絕。
-- 風險低：只拿到 key 過不了 Cloudflare Access（`SPEC.md` §4 第 4 層）。改成 H1 是為了跟 `~/.cloudflared` 的處理方式一致，不依賴審核者的判斷。
+- 風險低：只拿到 key 過不了 Cloudflare Access（`SPEC.md` §3 第 4 層）。改成 H1 是為了跟 `~/.cloudflared` 的處理方式一致，不依賴審核者的判斷。
 
 **實作修改**
 
@@ -24,8 +24,7 @@
 
 **規格修改（合併時）**
 
-- `spec/gate.md` §3.2：H1 列的憑證位置加入 `~/.config/basalt-connect/`。
-- `spec/gate.md` §10：測試表加入 T34。
-- `spec/gate.md` §13：刪除第 1 項（basalt API key 不在 H1 保護範圍），其餘重新編號。
-- `SPEC.md` §6：plugin `basalt` 的版本改為 0.3.1。
-- `SPEC.md` §8：「T1–T33」改為「T1–T34」。
+- `spec/gate.md` §3.1：H1 列的憑證位置加入 `~/.config/basalt-connect/`。
+- `spec/gate.md` §6：驗收條件加入 T34。
+- `spec/gate.md` §9：刪除第 1 項（basalt API key 不在 H1 保護範圍），其餘重新編號。
+- `docs/operations.md` §1：plugin `basalt` 的版本改為 0.3.1；§7：「T1–T33」改為「T1–T34」。

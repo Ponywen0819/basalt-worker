@@ -1,4 +1,4 @@
-# cloudflared config for the basalt tunnel (spec/network.md §2).
+# cloudflared config for the basalt tunnel (spec/network.md §5).
 # No secrets here: the tunnel credentials stay in ~/.cloudflared/<tunnel-id>.json (mode 400).
 tunnel: 783d5f07-01f6-4375-9ae9-1a7bb58536a0
 credentials-file: /home/user/.cloudflared/783d5f07-01f6-4375-9ae9-1a7bb58536a0.json

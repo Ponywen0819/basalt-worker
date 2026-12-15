@@ -618,7 +618,7 @@ REVIEW_SCHEMA = json.dumps({
 
 
 def run_reviewer(tid, m, req, timeout):
-    """V1–V7. Any failure becomes escalate."""
+    """Run the reviewer (spec/gate.md §3.3). Any failure becomes escalate."""
     t0 = time.time()
     rec = {"seq": req.get("seq"), "rule": req.get("rule"), "action": req.get("action"), "time": now_iso()}
     payload = {
@@ -675,7 +675,7 @@ def run_reviewer(tid, m, req, timeout):
         result = {"verdict": v, "reason": reason or "(no reason given)", "message": msg}
     except subprocess.TimeoutExpired:
         rec["error"] = f"timed out after {timeout}s"
-    except Exception as e:  # V6: every failure escalates
+    except Exception as e:  # every failure escalates (spec/gate.md §3.3)
         rec["error"] = str(e)[:500]
     if result is None:
         result = {"verdict": "escalate", "reason": f"reviewer failed ({rec['error']}); escalated to Claude.", "message": "", "error": rec["error"]}

@@ -11,7 +11,7 @@ import (
 )
 
 // foregroundAttrs makes the kernel stop cloudflared if basalt-connect itself is
-// killed hard (SIGKILL), so no orphan keeps the port open (spec/network.md §4.3).
+// killed hard (SIGKILL), so no orphan keeps the port open (spec/network.md §3).
 func foregroundAttrs() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
 }

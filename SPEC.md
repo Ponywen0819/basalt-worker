@@ -1,164 +1,92 @@
 # basalt-worker 規格總覽
 
-## 1. 這份規格
+## 1. 目的
 
-- 規格由這份總覽和 `spec/` 底下的四份元件規格組成，合起來是目前實作的唯一參考。程式碼與規格不一致時視為錯誤，兩邊要改成一致。
-- 只記錄目前的實作，不記錄歷史版本與實作過程；過去的狀態看 git 紀錄。
-- 下一版要做的修改寫在根目錄的 `SPEC-next.md`。修改實作完成並合併之後，才把內容寫進這份總覽與 `spec/`，再刪除 `SPEC-next.md`。
+在家裡這台有 GPU 的機器上用 basalt 跑 Qwen4-35B-A3B，讓使用者在自己的電腦上安全地使用它：opencode 直接用這個模型寫程式，Claude Code 則把範圍明確的工作派給 opencode，並由一道審核閘門控管 opencode 能做的事。
+
+不做的事：
+
+- 多台 GPU、多模型、負載平衡
+- 計費、用量配額、使用者管理
+- 給無人值守程式用的服務權杖
+- 修改 basalt 原始碼（子模組固定在一個 commit）
+- 把 opencode 關進 sandbox：審核閘門是警報器，不是隔離
+
+## 2. 架構
+
+```mermaid
+flowchart TB
+  subgraph client["使用者電腦"]
+    cc["Claude Code<br/>basalt plugin"]
+    disp["basalt-dispatch（派工）"]
+    oc["opencode<br/>（帶審核閘門）"]
+    bc["basalt-connect<br/>127.0.0.1:18080"]
+    cc --> disp --> oc
+    oc -- "http://127.0.0.1:18080/v1" --> bc
+  end
+  access["Cloudflare Access<br/>只允許指定的 Google 帳號"]
+  subgraph server["這台機器"]
+    cf["cloudflared<br/>systemd user 服務"]
+    basalt["basalt serve<br/>只聽 127.0.0.1:8080，要 API key"]
+    cf -- "tcp://127.0.0.1:8080" --> basalt
+  end
+  bc -- "cloudflared access tcp<br/>HTTPS / WebSocket，帶 Access 權杖" --> access
+  access -- "Cloudflare Tunnel<br/>由伺服器主動連出" --> cf
+```
+
+| 部分 | 負責 | 提供給其他部分 | 規格 |
+|---|---|---|---|
+| LLM 服務 | 在伺服器上提供 Qwen4-35B-A3B 的 OpenAI 相容 API | 伺服器本機上要 API key 的 `/v1`；opencode 的 `basalt` provider | [provider.md](spec/provider.md) |
+| 網路 | 讓使用者電腦安全連到伺服器，只放行使用者本人 | 使用者電腦上的 `http://127.0.0.1:18080/v1`；`basalt-connect ensure` 的結束碼 | [network.md](spec/network.md) |
+| 派工 | 把工作交給 opencode、有事時叫醒 Claude、審查後套回 | `basalt-dispatch` 指令；每個任務一個 worktree 與任務目錄 | [dispatch.md](spec/dispatch.md) |
+| 審核閘門 | 控管 opencode 在 worktree 以外的每個操作 | 分類規則；送審請求與決定的檔案格式 | [gate.md](spec/gate.md) |
+
+## 3. 信任邊界
+
+- **對外只有一個入口**：Cloudflare Access，只有使用者本人的 Google 帳號能通過。伺服器不開對外 port，服務只聽本機。
+- **憑證不進程式**：client 與 plugin 不含任何密碼、權杖或 API key；Access 權杖由使用者自己登入取得，API key 放在使用者權限 600 的檔案。
+- **opencode 不可信**：模型可能被程式碼或網頁裡的文字誤導。它在 worktree 以外的操作都要經過審核閘門，憑證位置一律拒絕。
+- **送審內容不可信**：審核者沒有任何工具，請求內容只當資料判斷。
+
+| 層 | 機制 | 擋下什麼 |
+|---|---|---|
+| 1 | Cloudflare Access + Google 登入 | 不在允許清單的人 |
+| 2 | Tunnel，不開對外 port | 掃 port、直接打 IP |
+| 3 | basalt 只聽 `127.0.0.1` | 區網內其他裝置 |
+| 4 | basalt 要 API key | Access 設定出錯，或本機轉送 port 被其他程式使用 |
+| 5 | `basalt-connect` 只綁 `127.0.0.1` | 區網內其他裝置借用已登入的通道 |
+| 6 | 審核閘門 | opencode 在 worktree 以外的操作 |
+
+## 4. 一次派工的流程
+
+1. Claude Code 開 session 時，hook 讓本機轉送在背景跑起來，告訴 Claude 能不能派工。
+2. Claude 寫好自足的 prompt，`basalt-dispatch start` 建立任務 worktree，啟動帶審核閘門的 opencode；Claude 用背景執行掛 `wait`。
+3. opencode 經本機轉送、Cloudflare 呼叫 basalt 上的模型。
+4. 閘門把 opencode 的操作分成拒絕、放行、送審。送審的先由小模型判斷，拿不定的叫醒 Claude，Claude 也拿不定時問使用者。
+5. 任務結束時叫醒 Claude；Claude 看 diff、自己跑測試，再套回主 checkout（不 commit）或丟棄。
+
+## 5. 關鍵決定
+
+| 決定 | 理由 |
+|---|---|
+| 對外只用 Cloudflare Tunnel + Access | 不開 port、不暴露家用 IP，登入交給 Google |
+| 保留 basalt API key | Access 設定出錯時的最後防線 |
+| 一次一個請求、一次一個任務 | 這台機器的 RAM 有限 |
+| 派工在獨立 worktree 進行，審查後才套回，不自動 commit | 不動使用者的 checkout；每個改動都先經 Claude 檢查 |
+| 派工非同步：背景 `wait` 叫醒 Claude | Claude 不用輪詢；桌面 app 載入不了 channel 推送 |
+| 審核分層：固定規則 → 小模型 → Claude → 使用者，送審不逾時 | 例行判斷便宜又快，少數難題才打擾 Claude 與使用者 |
+
+## 6. 文件
 
 | 文件 | 內容 |
 |---|---|
-| `SPEC.md`（本文件） | 目標與範圍、架構、安全層次、一次派工的流程、版本與平台、目錄結構、測試總覽 |
-| [`spec/provider.md`](spec/provider.md) | LLM 服務：basalt、模型、API key、伺服器安裝、opencode 的 provider 設定 |
-| [`spec/network.md`](spec/network.md) | 網路：Cloudflare Tunnel、Cloudflare Access、client `basalt-connect` |
-| [`spec/dispatch.md`](spec/dispatch.md) | 派工：basalt-dispatch、任務 worktree、runner、delegate skill、hooks |
-| [`spec/gate.md`](spec/gate.md) | 審核閘門：分類規則、gate plugin、審核者、升級、閘門設定檔 |
+| `SPEC.md`（本文件） | 目的、架構、信任邊界、流程、關鍵決定 |
+| `spec/*.md` | 四個部分的規格，章節相同：目的與責任、介面、行為、安全考量、設定、驗收條件、限制、設計決定、已知問題 |
+| [`docs/operations.md`](docs/operations.md) | 環境現況：硬體與版本、伺服器服務、效能、Cloudflare 後台設定、建置與安裝、驗證紀錄 |
+| `SPEC-next.md` | 下一版要做的規格修改（有排定的修改時才存在） |
 
-每份元件規格各有自己的驗收、限制、設計決定與已知問題。
+規則：
 
-## 2. 目標與範圍
-
-這台機器用 basalt 提供 Qwen4-35B-A3B 推理服務。使用者的電腦透過 Cloudflare Access 與 Tunnel 連到它，opencode 用這個模型工作；Claude Code 再透過 plugin 把範圍明確的工作派給 opencode，並由一道審核閘門控管 opencode 能做的事。
-
-不在範圍內：
-
-- 多台 GPU、多模型切換、負載平衡
-- 計費、用量配額、使用者管理介面
-- 給無人值守程式用的服務權杖
-- 修改 basalt 原始碼：它是子模組，固定在一個 commit
-- 隔離 opencode 的檔案系統與網路（sandbox）：審核閘門是警報器，不是 sandbox（[gate.md §11](spec/gate.md#11-限制與風險)）
-
-## 3. 架構
-
-```
-┌──────────── 使用者電腦 ─────────────────────────────────────┐
-│ Claude Code ── basalt plugin                                │
-│   └─ basalt-dispatch（派工）→ opencode（帶審核閘門）          │
-│ opencode ──► http://127.0.0.1:18080/v1                      │
-│ basalt-connect                                              │
-│   └─ cloudflared access tcp，帶 Access 權杖（Google 登入）    │
-└───────────────────┬─────────────────────────────────────────┘
-                    │ HTTPS / WebSocket
-                    ▼
-        Cloudflare Access（只允許指定的 Google 帳號）
-                    │
-                    ▼ Cloudflare Tunnel（由伺服器主動連出）
-┌──────────── 這台機器 ───────────────────────────────────────┐
-│ cloudflared（systemd user 服務）──► tcp://127.0.0.1:8080     │
-│ basalt serve（systemd user 服務）：只聽 127.0.0.1:8080，要 API key │
-└─────────────────────────────────────────────────────────────┘
-```
-
-| 部分 | 元件 | 執行位置 | 規格 |
-|---|---|---|---|
-| LLM 服務 | basalt serve、模型、API key；opencode 的 basalt provider 設定 | 伺服器；使用者電腦的 opencode 設定 | [provider.md](spec/provider.md) |
-| 網路 | cloudflared Tunnel、Cloudflare Access、`basalt-connect` | 伺服器、Cloudflare、使用者電腦 | [network.md](spec/network.md) |
-| 派工 | `basalt-dispatch`、`gatectl.py`（runner）、delegate 與 status skill、SessionStart 與 Stop hook | 使用者電腦（Claude Code） | [dispatch.md](spec/dispatch.md) |
-| 審核閘門 | `gate.js`（opencode 程序內）、審核者（`claude -p`）、閘門設定檔 | 使用者電腦 | [gate.md](spec/gate.md) |
-
-各部分之間的介面：
-
-- 派工 → 網路：`basalt-dispatch start` 與 SessionStart hook 執行 `basalt-connect ensure`，用結束碼判斷能不能派工。
-- 派工 → LLM 服務：任務的 opencode 沿用使用者的 opencode 設定，透過 basalt provider 呼叫模型。
-- 派工 ↔ 審核閘門：透過任務目錄的 `gate/` 交換檔案。dispatch 啟動 opencode 時用環境變數告訴 gate plugin 任務目錄、worktree 與監督者；gate 把送審請求寫進 `gate/pending/`；runner 呼叫審核者，`approve`、`deny` 寫入 `gate/decisions/`；`wait` 在有升級請求時叫醒 Claude。
-
-## 4. 安全層次
-
-| 層 | 機制 | 擋下什麼 | 規格 |
-|---|---|---|---|
-| 1 | Cloudflare Access + Google 登入 | 不在允許清單的人，請求到不了這台機器 | network.md |
-| 2 | Tunnel，不開對外 port | 掃 port、直接打 IP；家用 IP 不暴露 | network.md |
-| 3 | basalt 只聽 `127.0.0.1` | 區網內其他裝置 | provider.md |
-| 4 | basalt `--api-key-file` | Access 設定出錯，或 client 本機轉送 port 被其他程式使用時的最後防線 | provider.md |
-| 5 | `basalt-connect` 只綁 `127.0.0.1` | 區網內其他裝置借用使用者已登入的通道 | network.md |
-| 6 | 審核閘門 | opencode 在任務 worktree 以外的操作，先經過規則、審核模型、Claude 與使用者 | gate.md |
-
-## 5. 一次派工的流程
-
-1. Claude Code 開 session 時，SessionStart hook 執行 `basalt-connect ensure`，讓本機轉送在背景跑起來，並告訴 Claude 能不能派工。
-2. Claude 依 delegate skill 寫好自足的 prompt，執行 `basalt-dispatch start`：建立任務 worktree，啟動載入 gate plugin 的 opencode。然後用背景執行掛 `basalt-dispatch wait`。
-3. opencode 透過 `127.0.0.1:18080` → Cloudflare → basalt 呼叫模型。
-4. opencode 的每個工具呼叫與權限請求都先經過閘門分類：硬性禁止的拒絕、範圍內的放行，其餘送審。送審的先交給審核者；審核者拿不定或屬於必升級規則的，`wait` 叫醒 Claude 決定，Claude 也拿不定時問使用者。
-5. 任務結束，`wait` 叫醒 Claude。Claude 看 diff、自己跑測試，再 `apply` 套回主 checkout（不 commit）或 `discard`。
-
-## 6. 版本與平台
-
-| 元件 | 版本 |
-|---|---|
-| basalt | 子模組 `basalt/`，commit `488350d31`（`v0.7.3-75-g488350d31`） |
-| 模型 | Qwen4-35B-A3B，NVFP4 |
-| cloudflared（伺服器） | 2026.12.0 |
-| `basalt-connect` | 建置時取自 `git describe` |
-| plugin `basalt` | 0.3.0 |
-| opencode | v2.5.1（plugin 要求主版本 2） |
-| Claude Code | 2.1.346 |
-
-| 元件 | Linux | macOS | Windows |
-|---|---|---|---|
-| 伺服器（basalt、cloudflared 服務） | 這台機器，systemd user 服務 | — | — |
-| `basalt-connect` | 有執行檔，已實測 | 有執行檔，未實測 | 有執行檔，未實測 |
-| plugin（派工、審核閘門） | 已實測 | 未實測；需要 bash、python3、git | 原生不支援：`basalt-dispatch` 是 bash 腳本 |
-
-## 7. 目錄結構
-
-```
-basalt-worker/
-├── SPEC.md                        規格總覽（本文件）
-├── SPEC-next.md                   下一版的規格變更（有排定的修改時才存在）
-├── spec/
-│   ├── provider.md                LLM 服務
-│   ├── network.md                 網路
-│   ├── dispatch.md                派工
-│   └── gate.md                    審核閘門
-├── .gitignore                     models/、bench-runs/、secrets/、client/dist/、.venv/
-├── .gitmodules                    basalt 子模組
-├── .claude-plugin/marketplace.json
-├── basalt/                        子模組（basalt 原始碼與編譯產出）
-├── models/                        模型檔（不進 git）
-├── bench-runs/                    效能測試紀錄（不進 git）
-├── secrets/basalt-api-key         basalt API key（不進 git，權限 600）
-├── server/
-│   ├── basalt.service             systemd user unit 範本
-│   ├── cloudflared.service        systemd user unit 範本
-│   ├── cloudflared.yml            Tunnel 設定
-│   └── install.sh                 安裝 / 更新兩個服務
-├── client/                        basalt-connect（Go）
-│   ├── main.go                    參數、指令分派、結束碼
-│   ├── commands.go                各指令
-│   ├── cloudflared.go             找 cloudflared、版本檢查
-│   ├── token.go                   讀 Access 權杖
-│   ├── state.go                   背景轉送的狀態檔與 port 檢查
-│   ├── proc_*.go                  各平台的程序控制
-│   ├── main_test.go
-│   ├── build.sh                   交叉編譯 6 個平台
-│   ├── dist/                      編譯產出與 SHA256SUMS（不進 git）
-│   ├── opencode.example.json
-│   └── README.md
-└── claude-plugin/                 Claude Code plugin「basalt」
-    ├── .claude-plugin/plugin.json
-    ├── bin/basalt-dispatch
-    ├── lib/gatectl.py
-    ├── opencode/gate.js
-    ├── reviewer/prompt.md
-    ├── hooks/hooks.json、session-start.sh
-    ├── skills/delegate/、status/
-    ├── tests/
-    └── README.md
-```
-
-## 8. 測試總覽
-
-| 部分 | 自動測試 | 其他測試 | 驗收表 |
-|---|---|---|---|
-| LLM 服務 | — | 手動 | [provider.md §6](spec/provider.md#6-驗收) |
-| 網路 | `client/main_test.go`（`go test`；`client/build.sh` 會先跑） | 手動，各平台實機 | [network.md §5](spec/network.md#5-驗收) |
-| 派工 | `claude-plugin/tests/dispatch-test.sh`（假 opencode、假審核者、假 basalt-connect） | `claude-plugin/tests/sdk-session.py` 驅動 SDK 模式的 Claude Code session | [dispatch.md §13](spec/dispatch.md#13-測試) |
-| 審核閘門 | `claude-plugin/tests/run-gate-tests.sh`（以 opencode 內建的 Bun 執行 `gate.test.js`） | 真 opencode、真審核者 | [gate.md §10](spec/gate.md#10-測試) |
-
-plugin 的測試 T1–T33 分在 dispatch.md 與 gate.md，在 opencode v2.5.1、Claude Code 2.1.346 全部通過。每次修改 plugin 都重跑兩套自動測試；升級 opencode 或 Claude Code 後，連同真 opencode、真審核者與 SDK session 的測試一起重跑。
-
-## 9. 跨元件的限制
-
-| 項目 | 說明 | 處理方式 |
-|---|---|---|
-| 單點故障 | 這台機器、家用網路或電力出問題，服務就中斷，派工也無法使用 | 不處理 |
+- `SPEC.md` 與 `spec/` 是目前實作的唯一參考，與程式不一致時視為錯誤。
+- 寫進規格的，至少要符合一項：別的部分或使用者會依賴它；改它需要做決定；有測試在驗證它。其餘以程式碼為準。
+- 下一版的修改先寫在 `SPEC-next.md`，實作並合併後才改 `SPEC.md` 與 `spec/`，再刪除 `SPEC-next.md`。

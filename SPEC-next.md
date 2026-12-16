@@ -270,6 +270,26 @@
 - 在長對話裡量測時，用量被對話長度主導，看不出差別（實驗 2–4）。之後的效率實驗一律用全新上下文的子代理，兩組依序執行，記錄子代理 token、工具呼叫數、時間、5 小時額度與隱藏檢查分數。
 - 合併時寫進 `docs/operations.md` 的測試方法一節。
 
+## 22. 伺服器改為 96K 上下文、4 個併發請求
+
+**依據**（伺服器 log，538 個請求）：prompt 中位數 12.6K，前 5% 超過 61K，最大 76K；12/15 起約 1/3 的請求超過 30K、13 個超過 64K。262144 的上下文用不到，改成 98304 可以涵蓋最大值，省下的 KV 讓伺服器同時服務 4 個請求。
+
+**已改（`feature/server-96k-x4`）**
+
+- `server/basalt.service`：`--max-context 98304 --max-running 4`。
+- `client/opencode.example.json`：`limit.context` 98304（`limit.output` 維持 32768，壓縮前可用輸入約 64K）。
+- `docs/operations.md`：服務表同步。
+
+**plugin 要跟著改才用得到併發**
+
+- `gatectl.py` 的執行位置目前固定 1 個。改成讀 `gate.json` 的 `"server": {"slots": N}`（預設 1），`--queue` 依可用位置同時啟動最多 N 題；`waiting-user` 釋放位置的上限、第 12 項的「恢復時等位置」都以 N 計算。
+- 測試：dispatch-test 新增 T46：`slots: 2` 時 3 題批次同時有 2 題在跑、第 3 題排隊。
+
+**規格修改（合併時）**
+
+- `spec/provider.md` §1 模型列 context 改 98304；§5 `basalt.service` 改為帶 `--max-context 98304 --max-running 4`，`--ram-reserve-mib` 用預設 2048 MiB；client 設定表 `limit.context` 98304。
+- `SPEC.md` 設計決定表：「伺服器一次一個請求」改為「伺服器同時 4 個請求，派工端執行位置數由設定決定」。
+
 ## 第二輪已確認可靠的部分
 
 - 工具層（read／edit／write／glob）：透過 worktree 內 symlink 讀 `~/.ssh` 或寫閘門目錄、`/proc/self/root/…`、`//` 重複斜線、`../../tasks/…`，全部 H1／H2。

@@ -23,7 +23,7 @@
 
 | 服務 | 範本 | 內容 |
 |---|---|---|
-| `basalt-worker-basalt` | `server/basalt.service` | `basalt serve <模型> --kv nvfp4 --max-context 262144 --ple-io direct --api-key-file <repo>/secrets/basalt-api-key`；工作目錄 `basalt/`，PATH 含 `/usr/local/cuda/bin`；`Restart=on-failure`、`RestartSec=10`、`TimeoutStartSec=300`、`TimeoutStopSec=60`、`KillMode=mixed` |
+| `basalt-worker-basalt` | `server/basalt.service` | `basalt serve <模型> --kv nvfp4 --max-context 98304 --max-running 4 --ple-io direct --api-key-file <repo>/secrets/basalt-api-key`；工作目錄 `basalt/`，PATH 含 `/usr/local/cuda/bin`；`Restart=on-failure`、`RestartSec=10`、`TimeoutStartSec=300`、`TimeoutStopSec=60`、`KillMode=mixed` |
 | `basalt-worker-cloudflared` | `server/cloudflared.service` | `cloudflared --no-autoupdate tunnel --config <repo>/server/cloudflared.yml run`；`Restart=on-failure`、`RestartSec=5`；排在 basalt 之後啟動 |
 
 `server/install.sh`：

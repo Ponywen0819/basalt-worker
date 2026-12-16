@@ -12,7 +12,7 @@
         "Qwen4-35B-A3B": {
           "name": "Qwen4 35B A3B (basalt)",
           "limit": {
-            "context": 262144,
+            "context": 98304,
             "output": 32768
           },
           "capabilities": {

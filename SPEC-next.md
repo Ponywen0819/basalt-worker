@@ -55,3 +55,21 @@
 **規格修改（合併時）**
 
 - `spec/gate.md` §3.1 shell 白名單「建置與測試」加入 `sh -n`／`bash -n`。
+
+## 3. R5 唯讀放寬補上 `remote` 與 `worktree list`
+
+**現象**
+
+- 第二輪測試 t2：`git remote -v` 仍被 R5 升級給 Claude。0.3.1 只放寬了 `config` 的讀取與 `clean` 的預演。
+
+**實作修改**
+
+- `gate.js` 的 git 分支：`remote`（不帶參數、只帶 `-v`／`--verbose`）、`remote get-url NAME`、`remote show NAME` 以外不放行；`worktree list` 放行。`remote add`／`remove`／`rename`／`set-url`、`worktree add`／`remove`／`prune` 維持 R5。
+
+**測試**
+
+- T40 補：`git remote`、`git remote -v`、`git remote get-url origin`、`git worktree list` → P2；`git remote add x y`、`git remote set-url origin z`、`git worktree add ../x` → R5。
+
+**規格修改（合併時）**
+
+- `spec/gate.md` §3.1：R5 的例外清單與 shell 白名單 git 列補上 `remote`／`remote -v`／`remote get-url`／`remote show` 與 `worktree list`。

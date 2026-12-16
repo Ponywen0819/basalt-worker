@@ -60,10 +60,10 @@ flowchart TB
 ## 4. 一次派工的流程
 
 1. Claude Code 開 session 時，hook 讓本機轉送在背景跑起來，告訴 Claude 能不能派工。
-2. Claude 寫好自足的 prompt，`basalt-dispatch start` 建立任務 worktree，啟動帶審核閘門的 opencode；Claude 用背景執行掛 `wait`。
+2. Claude 寫好自足的 prompt，`basalt-dispatch start` 建立任務 worktree（可附 `--verify` 指定驗收指令，或以 `--queue --batch` 批次排隊），啟動帶審核閘門的 opencode；Claude 用背景執行掛 `wait`（或 `wait --batch`）。
 3. opencode 經本機轉送、Cloudflare 呼叫 basalt 上的模型。
 4. 閘門把 opencode 的操作分成拒絕、放行、送審。送審的先由小模型判斷，拿不定的叫醒 Claude，Claude 也拿不定時問使用者。
-5. 任務結束時叫醒 Claude；Claude 看 diff、自己跑測試，再套回主 checkout（不 commit）或丟棄。
+5. opencode 結束後 runner 獨立執行 `--verify`（若有指定），任務（或整批）結束時叫醒 Claude；Claude 看 diff 與驗收結果（必要時用 `check` 補跑測試），再套回主 checkout（不 commit）或丟棄。
 
 ## 5. 關鍵決定
 

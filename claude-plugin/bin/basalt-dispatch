@@ -3,30 +3,33 @@
 # isolated git worktree, with an approval gate (spec/dispatch.md); then let
 # the caller review, apply or discard the result.
 #
-#   basalt-dispatch start [--title T] [--timeout SEC] [--from-head] [--in-place] [--no-reviewer] [PROMPT...]
+#   basalt-dispatch start [--title T] [--timeout SEC] [--from-head] [--in-place] [--no-reviewer] [--verify CMD] [--queue] [--batch ID] [PROMPT...]
 #       Start a task in the background and print its task ID. PROMPT from the
 #       arguments, or from stdin when none are given. The worktree starts from
 #       the checkout as it is now (uncommitted and untracked files included);
-#       --from-head starts from HEAD. Exit 5 when another task is running.
-#   basalt-dispatch wait TASK        block until a request needs Claude (exit 3) or the task ends (0 done, 1 failed)
+#       --from-head starts from HEAD. Exit 5 when another task is running
+#       unless --queue is given (queues in FIFO order for strict concurrency=1).
+#   basalt-dispatch wait TASK [TASK...]       block until a request needs Claude (exit 3) or all tasks end (0 all done, 1 otherwise)
+#   basalt-dispatch wait --batch BATCH_ID     wait for all tasks in a batch
 #   basalt-dispatch pending TASK     open requests and their state
 #   basalt-dispatch approve TASK SEQ --note WHY [--by user] [--pattern GLOB]
 #   basalt-dispatch deny TASK SEQ [--by user] MESSAGE
 #   basalt-dispatch ask TASK SEQ --note WHY      mark a request as waiting for the user
-#   basalt-dispatch cancel TASK      stop opencode; the worktree is kept
-#   basalt-dispatch log TASK         audit summary, reviewer judgments, opencode output
+#   basalt-dispatch cancel TASK      stop opencode (or cancel a queued task); the worktree is kept
+#   basalt-dispatch log TASK         audit summary, reviewer judgments, verify output, opencode output
 #   basalt-dispatch tools [--since 7d]   tools blocked by the gate (H4)
+#   basalt-dispatch check   TASK|WORKTREE -- CMD [ARGS...]  run a verification command inside the task worktree
 #   basalt-dispatch diff    TASK|WORKTREE   status and full diff (incl. new files)
 #   basalt-dispatch apply   TASK|WORKTREE   copy the changes into the main checkout, remove the worktree
 #   basalt-dispatch discard TASK|WORKTREE   remove the worktree and its changes
 #   basalt-dispatch list             opencode worktrees of this repository
-#   basalt-dispatch status           basalt-connect status + running tasks
+#   basalt-dispatch status           basalt-connect status + running/queued tasks
 #
 # Environment: BASALT_MODEL (default basalt/Qwen4-35B-A3B), OPENCODE_BIN,
 # BASALT_DISPATCH_TIMEOUT (seconds, default 1800), BASALT_CLAUDE_BIN (reviewer),
 # BASALT_STATE_DIR (default ~/.cache/basalt-dispatch).
 #
-# One task at a time: basalt serves one request at a time.
+# Server concurrency is 1: --queue enqueues tasks locally in FIFO order.
 
 set -uo pipefail
 
@@ -105,7 +108,7 @@ snapshot_commit() {
 }
 
 cmd_start() {
-  local title="" in_place=0 from_head=0 no_reviewer=0 prompt
+  local title="" in_place=0 from_head=0 no_reviewer=0 queue=0 batch="" verify="" prompt
   while (( $# )); do
     case $1 in
       --title) title=${2:?--title needs a value}; shift 2 ;;
@@ -113,6 +116,9 @@ cmd_start() {
       --in-place) in_place=1; shift ;;
       --from-head) from_head=1; shift ;;
       --no-reviewer) no_reviewer=1; shift ;;
+      --queue) queue=1; shift ;;
+      --batch) batch=${2:?--batch needs a value}; shift 2 ;;
+      --verify) verify=${2:?--verify needs a value}; shift 2 ;;
       --) shift; break ;;
       -*) die "unknown option $1" ;;
       *) break ;;
@@ -137,14 +143,16 @@ cmd_start() {
   bc=$(find_basalt_connect) || exit 1
   "$bc" ensure >/dev/null || die "basalt-connect ensure failed (login needed? run: basalt-connect login)"
 
-  local stamp name id
+  local stamp name id rc
   stamp=$(date +%Y%m%d-%H%M%S)
   if (( in_place )); then name=$(basename "$PWD"); else name=$(basename "$root"); fi
   id="$name-$stamp-$$"
-  gatectl reserve "$id" "$$"
-  local rc=$?
-  (( rc == 0 )) || exit "$rc"
-  trap 'gatectl release "$id"' EXIT
+  if (( queue == 0 )); then
+    gatectl reserve "$id" "$$"
+    rc=$?
+    (( rc == 0 )) || exit "$rc"
+    trap 'gatectl release "$id"' EXIT
+  fi
 
   # The task worktree is created here rather than with opencode's --worktree,
   # which always starts from HEAD. Its HEAD is the base (a snapshot commit when
@@ -169,10 +177,13 @@ cmd_start() {
             --timeout "$TIMEOUT" --supervisor "$sup" --base "$base")
   (( in_place )) && la+=(--in-place)
   (( no_reviewer )) && la+=(--no-reviewer)
+  (( queue )) && la+=(--queue)
+  [[ -n "$batch" ]] && la+=(--batch "$batch")
+  [[ -n "$verify" ]] && la+=(--verify "$verify")
   gatectl "${la[@]}"
   rc=$?
   rm -f "$pf"
-  trap - EXIT     # the runner holds the lock now; it releases it when opencode ends
+  trap - EXIT     # the runner (or queue) owns the task now
   return "$rc"
 }
 
@@ -189,6 +200,22 @@ enter_repo_of() {
   local common
   common=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || die "$1 is not inside a git repository"
   cd "$(dirname "$common")" || exit 1
+}
+
+cmd_check() {
+  local target=${1:?usage: basalt-dispatch check TASK|WORKTREE -- CMD [ARGS...]}
+  shift
+  [[ "${1:-}" == "--" ]] && shift
+  (( $# )) || die "usage: basalt-dispatch check TASK|WORKTREE -- CMD [ARGS...]"
+  local wt
+  wt=$(task_worktree "$target") || exit 1
+  enter_repo_of "$wt"
+  wt=$(check_worktree "$wt") || exit 1
+  if (( $# == 1 )) && [[ ! -x "$wt/$1" && ! -x "$1" ]] && [[ "$1" == *[[:space:]\;\|\&\$\`\<\>\(\)]* ]]; then
+    ( cd "$wt" && bash -c "$1" )
+  else
+    ( cd "$wt" && "$@" )
+  fi
 }
 
 cmd_diff() {
@@ -306,11 +333,12 @@ case "${1:-}" in
   start) shift; cmd_start "$@" ;;
   run) echo "basalt-dispatch: 'run' was removed in 0.3.0; use 'start' and then 'wait' (in the background)." >&2; exit 2 ;;
   wait|pending|approve|deny|ask|cancel|log|tools) gatectl "$@" ;;
+  check) shift; cmd_check "$@" ;;
   diff) shift; cmd_diff "$@" ;;
   apply) shift; cmd_apply "$@" ;;
   discard) shift; cmd_discard "$@" ;;
   list) shift; cmd_list ;;
   status) shift; cmd_status ;;
-  -h|--help|help|"") sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//' ;;
+  -h|--help|help|"") sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) die "unknown command $1 (try --help)" ;;
 esac

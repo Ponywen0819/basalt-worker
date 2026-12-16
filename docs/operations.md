@@ -13,7 +13,7 @@
 | 模型 | `models/Qwen4-35B-A3B-NVFP4.basalt`（32.02 GiB，不進 git） |
 | cloudflared（伺服器） | `/usr/local/bin/cloudflared` 2026.12.0 |
 | Go | 1.26.8（建置 `basalt-connect`） |
-| plugin `basalt` | 0.3.1 |
+| plugin `basalt` | 0.4.0 |
 | opencode | v2.5.1 |
 | Claude Code | 2.1.346 |
 
@@ -97,7 +97,7 @@
 | network NW-2、NW-4、NW-5、NW-8–NW-11 | Linux 通過；Windows、macOS 未測 |
 | network NW-7 | 建置通過；只在 Linux 實際執行過 |
 | network NW-3 | 未測 |
-| plugin T1–T37 | 全部通過（opencode v2.5.1、Claude Code 2.1.346） |
+| plugin T1–T39 | 全部通過（opencode v2.5.1、Claude Code 2.1.346） |
 
 自動測試：
 

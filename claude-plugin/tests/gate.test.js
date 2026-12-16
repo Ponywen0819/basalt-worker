@@ -271,7 +271,7 @@ test("R14 tool review waits for a decision and throws on deny", async () => {
 });
 
 test("T34 basalt-connect API key and extra-credentials.json are denied by H1", async () => {
-  expect(G.VERSION).toBe("0.3.1");
+  expect(G.VERSION).toBe("0.4.0");
   const g34 = path.join(root, "gate-t34");
   const customDir = path.join(root, "custom-secrets");
   const customKey = path.join(customDir, "basalt-api-key");

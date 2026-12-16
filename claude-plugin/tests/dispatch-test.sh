@@ -420,7 +420,183 @@ assert "HEAD_MARKER" in s and "TAIL_MARKER" in s, "log missing markers"
 EOF
 }
 
-ALL=(t_T9 t_T11 t_T15 t_T20 t_T24 t_T25 t_T31 t_hooks t_cancel_and_tools t_timeout t_edges t_from_elsewhere t_extra_credentials t_T37 t_summary_truncation)
+t_T38() {
+  fresh T38
+  cat > test_mod.py <<'EOF'
+import unittest, mod
+class T(unittest.TestCase):
+    def test_val(self):
+        self.assertEqual(mod.VAL, 42)
+EOF
+  git add test_mod.py && git -c user.name=t -c user.email=t@t commit -qm add_test
+
+  # --verify passes
+  echo '[{"tool": "write", "path": "mod.py", "content": "VAL = 42\n"}]' | scenario
+  start --verify "python3 -m unittest test_mod.py" "good mod"; check "start --verify (pass) succeeds" test $? = 0
+  local id1; id1=$(awk '/^task:/{print $2}' "$T/start.out")
+  waitt "$id1"; check "wait exits 0 when verify passes" test $? = 0
+  check "summary reports verify: PASSED (exit 0)" grep -q "=== verify: PASSED (exit 0)" "$T/wait.out"
+  check "summary includes verify tail (OK)" grep -q "^OK$" "$T/wait.out"
+  check "verify.log created" test -f "$BASALT_STATE_DIR/tasks/$id1/verify.log"
+  check "meta records verify_exit=0" python3 -c "import json,sys; m=json.load(open(sys.argv[1])); assert m['verify_exit'] == 0" "$BASALT_STATE_DIR/tasks/$id1/meta.json"
+  "$D" log "$id1" > "$T/log1.out"
+  check "log includes verify PASSED" grep -q "=== verify: PASSED (exit 0)" "$T/log1.out"
+
+  # --verify fails (opencode exits 0, verify exits 1)
+  echo '[{"tool": "write", "path": "mod.py", "content": "VAL = 99\n"}]' | scenario
+  start --verify "python3 -m unittest test_mod.py" "bad mod"; check "start --verify (fail) succeeds" test $? = 0
+  local id2; id2=$(awk '/^task:/{print $2}' "$T/start.out")
+  waitt "$id2"; check "wait exits 0 when opencode succeeded despite verify fail" test $? = 0
+  check "summary clearly reports verify: FAILED (exit 1)" grep -q "=== verify: FAILED (exit 1)" "$T/wait.out"
+  check "summary includes assertion failure tail" grep -q "AssertionError: 99 != 42" "$T/wait.out"
+  check "meta keeps status=done and verify_exit=1" python3 -c "import json,sys; m=json.load(open(sys.argv[1])); assert m['status']=='done' and m['verify_exit']==1" "$BASALT_STATE_DIR/tasks/$id2/meta.json"
+  check "worktree preserved after verify failure" test -d "$BASALT_STATE_DIR/worktrees/$id2"
+
+  # --verify timeout
+  echo '[]' | scenario
+  BASALT_VERIFY_TIMEOUT=2 start --verify "sleep 10" "slow verify"; check "start --verify (timeout) succeeds" test $? = 0
+  local id3; id3=$(awk '/^task:/{print $2}' "$T/start.out")
+  waitt "$id3"; check "wait exits 0 after verify timeout" test $? = 0
+  check "summary reports verify timeout (exit 124)" grep -q "=== verify: FAILED (exit 124).*timed out" "$T/wait.out"
+
+  # basalt-dispatch check TASK|WORKTREE -- CMD [ARGS...]
+  "$D" check "$id1" -- python3 -m unittest test_mod.py > "$T/chk1.out" 2>&1
+  check "check by task ID returns 0 on passing worktree" test $? = 0
+  "$D" check "$id2" -- python3 -m unittest test_mod.py > "$T/chk2.out" 2>&1
+  check "check by task ID returns 1 on failing worktree" test $? = 1
+  local wt1="$BASALT_STATE_DIR/worktrees/$id1"
+  "$D" check "$wt1" -- "test -f mod.py && grep -q 42 mod.py" > "$T/chk3.out" 2>&1
+  check "check by worktree path with shell string returns 0" test $? = 0
+  "$D" check "$T/repo" -- true > "$T/chk_main.out" 2>&1
+  check "check refuses main checkout (exit 1)" test $? = 1
+  check "check error names main checkout" grep -q "main checkout" "$T/chk_main.out"
+}
+
+t_T39() {
+  fresh T39
+  # Part A: 3 queued tasks in batch b1 — strict concurrency=1, task 2 fails, task 3 still finishes
+  echo '[{"tool": "write", "path": "f1.txt", "content": "one\n"}, {"sleep": 1.5}]' > "$T/s1.json"
+  echo '[{"tool": "write", "path": "f2.txt", "content": "two\n"}, {"sleep": 1.0}, {"exit": 2}]' > "$T/s2.json"
+  echo '[{"tool": "write", "path": "f3.txt", "content": "three\n"}, {"sleep": 1.0}]' > "$T/s3.json"
+
+  FAKE_SCENARIO="$T/s1.json" start --queue --batch b1 "batch task 1"; check "b1 task 1 started" test $? = 0
+  local id1; id1=$(awk '/^task:/{print $2}' "$T/start.out")
+  FAKE_SCENARIO="$T/s2.json" start --queue --batch b1 "batch task 2"; check "b1 task 2 queued" test $? = 0
+  local id2; id2=$(awk '/^task:/{print $2}' "$T/start.out")
+  check "task 2 printed status: queued" grep -q "^status: *queued" "$T/start.out"
+  FAKE_SCENARIO="$T/s3.json" start --queue --batch b1 "batch task 3"; check "b1 task 3 queued" test $? = 0
+  local id3; id3=$(awk '/^task:/{print $2}' "$T/start.out")
+
+  # Stop hook blocks when queued tasks have no waiter; session-info & status report queued
+  check "Stop hook blocks without batch waiter" grep -q '"decision": "block"' <<< "$(hook)"
+  check "session-info lists queued tasks" grep -q "is queued" <<< "$(python3 -I "$GATECTL" session-info)"
+  check "status lists queued tasks" grep -q "queued" <<< "$("$D" status)"
+
+  timeout 90 "$D" wait --batch b1 > "$T/b1.out" 2>&1 &
+  local wpid=$!
+  sleep 0.7
+  check "Stop hook allows stop while wait --batch is attached" test -z "$(hook)"
+
+  # Sample concurrent live opencode processes while batch runs
+  local max_conc=0
+  while kill -0 "$wpid" 2>/dev/null; do
+    local c
+    c=$(python3 - "$BASALT_STATE_DIR/tasks" "$id1" "$id2" "$id3" <<'EOF'
+import json, os, pathlib, sys
+base = pathlib.Path(sys.argv[1])
+alive = 0
+for tid in sys.argv[2:]:
+    p = base / tid / "meta.json"
+    if not p.exists(): continue
+    m = json.load(open(p))
+    pid = m.get("opencode_pid")
+    if pid and m.get("status") not in ("done", "failed", "cancelled"):
+        try:
+            os.kill(int(pid), 0)
+            alive += 1
+        except OSError:
+            pass
+print(alive)
+EOF
+)
+    (( c > max_conc )) && max_conc=$c
+    sleep 0.2
+  done
+  wait "$wpid"; local rc=$?
+  check "strict concurrency=1 observed (max=$max_conc)" test "$max_conc" -le 1
+  check "wait --batch b1 exits 1 when 1 of 3 tasks failed ($rc)" test "$rc" = 1
+  check "batch summary header shows 2/3 done, 1 failed" grep -q "batch b1: 2/3 done, 1 failed, 0 cancelled" "$T/b1.out"
+  check "batch summary includes all 3 tasks" bash -c "grep -q '$id1' '$T/b1.out' && grep -q '$id2' '$T/b1.out' && grep -q '$id3' '$T/b1.out'"
+  check "task 1 done, task 2 failed, task 3 done" python3 - "$BASALT_STATE_DIR/tasks" "$id1" "$id2" "$id3" <<'EOF'
+import json, pathlib, sys
+base = pathlib.Path(sys.argv[1])
+m1 = json.load(open(base / sys.argv[2] / "meta.json"))
+m2 = json.load(open(base / sys.argv[3] / "meta.json"))
+m3 = json.load(open(base / sys.argv[4] / "meta.json"))
+assert m1["status"] == "done", m1
+assert m2["status"] == "failed", m2
+assert m3["status"] == "done", m3
+EOF
+  check "task 3 produced its file despite task 2 failure" test -f "$BASALT_STATE_DIR/worktrees/$id3/f3.txt"
+
+  # Part B: needs-claude wakes wait --batch with exit 3, queued tasks do NOT start during waiting-approval, cancel queued task
+  echo '[{"tool": "shell", "command": "ssh devbox ls", "norun": true}]' > "$T/sa.json"
+  echo '[{"tool": "write", "path": "fb.txt", "content": "b\n"}]' > "$T/sb.json"
+  echo '[{"tool": "write", "path": "fc.txt", "content": "c\n"}]' > "$T/sc.json"
+  FAKE_SCENARIO="$T/sa.json" start --queue --batch b2 "escalate task"
+  local idA; idA=$(awk '/^task:/{print $2}' "$T/start.out")
+  FAKE_SCENARIO="$T/sb.json" start --queue --batch b2 "to cancel"
+  local idB; idB=$(awk '/^task:/{print $2}' "$T/start.out")
+  FAKE_SCENARIO="$T/sc.json" start --queue --batch b2 "after cancel"
+  local idC; idC=$(awk '/^task:/{print $2}' "$T/start.out")
+
+  timeout 60 "$D" wait --batch b2 > "$T/b2_esc.out" 2>&1; rc=$?
+  check "wait --batch b2 wakes on needs-claude with exit 3 ($rc)" test "$rc" = 3
+  check "escalation output identifies task A and request 1" bash -c "grep -q 'task $idA' '$T/b2_esc.out' && grep -q -- '--- request 1 ' '$T/b2_esc.out'"
+  check "queued tasks stay queued while task A is waiting-approval" python3 - "$BASALT_STATE_DIR/tasks" "$idB" "$idC" <<'EOF'
+import json, pathlib, sys
+base = pathlib.Path(sys.argv[1])
+assert json.load(open(base / sys.argv[2] / "meta.json"))["status"] == "queued"
+assert json.load(open(base / sys.argv[3] / "meta.json"))["status"] == "queued"
+EOF
+
+  "$D" cancel "$idB" > "$T/cancel_q.out"
+  check "cancel on queued task reports cancelled" grep -q "cancelled" "$T/cancel_q.out"
+  check "cancelled queued task worktree kept" test -d "$BASALT_STATE_DIR/worktrees/$idB"
+  check "cancelled queued task removed from queue.json" python3 - "$BASALT_STATE_DIR/queue.json" "$idB" <<'EOF'
+import json, sys
+q = json.load(open(sys.argv[1]))
+assert sys.argv[2] not in q, q
+EOF
+
+  "$D" approve "$idA" 1 --note "ok" > /dev/null
+  timeout 60 "$D" wait --batch b2 > "$T/b2_done.out" 2>&1; rc=$?
+  check "wait --batch b2 exits 1 (2 done, 1 cancelled) ($rc)" test "$rc" = 1
+  check "batch b2 summary shows 2/3 done, 0 failed, 1 cancelled" grep -q "batch b2: 2/3 done, 0 failed, 1 cancelled" "$T/b2_done.out"
+  check "task C ran and created fc.txt" test -f "$BASALT_STATE_DIR/worktrees/$idC/fc.txt"
+  check "cancelled task B never ran (no fb.txt)" test ! -f "$BASALT_STATE_DIR/worktrees/$idB/fb.txt"
+
+  # Part C: dead-runner recovery + explicit multi-task wait TASK1 TASK2
+  echo '[{"sleep": 30}]' > "$T/sx.json"
+  echo '[{"tool": "write", "path": "fy.txt", "content": "recovered\n"}]' > "$T/sy.json"
+  FAKE_SCENARIO="$T/sx.json" start --queue "will die"
+  local idX; idX=$(awk '/^task:/{print $2}' "$T/start.out")
+  FAKE_SCENARIO="$T/sy.json" start --queue "should recover"
+  local idY; idY=$(awk '/^task:/{print $2}' "$T/start.out")
+  local rpid; rpid=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1]))['runner_pid'])" "$BASALT_STATE_DIR/tasks/$idX/meta.json")
+  kill -9 "$rpid" 2>/dev/null || true
+  timeout 60 "$D" wait "$idX" "$idY" > "$T/rec.out" 2>&1; rc=$?
+  check "explicit multi-task wait recovers dead runner and finishes ($rc)" test "$rc" = 1
+  check "dead task marked failed and queued task Y completed" python3 - "$BASALT_STATE_DIR/tasks" "$idX" "$idY" <<'EOF'
+import json, pathlib, sys
+base = pathlib.Path(sys.argv[1])
+assert json.load(open(base / sys.argv[2] / "meta.json"))["status"] == "failed"
+assert json.load(open(base / sys.argv[3] / "meta.json"))["status"] == "done"
+EOF
+  check "recovered task Y produced fy.txt" test -f "$BASALT_STATE_DIR/worktrees/$idY/fy.txt"
+}
+
+ALL=(t_T9 t_T11 t_T15 t_T20 t_T24 t_T25 t_T31 t_hooks t_cancel_and_tools t_timeout t_edges t_from_elsewhere t_extra_credentials t_T37 t_summary_truncation t_T38 t_T39)
 sel=("${@/#/t_}"); (( $# )) || sel=("${ALL[@]}")
 for CUR in "${sel[@]}"; do echo "== ${CUR#t_}"; ( "$CUR" ) ; done 2>&1 | tee "$ROOT/report.txt"
 p=$(grep -c '^  ok:' "$ROOT/report.txt"); f=$(grep -c '^  FAIL:' "$ROOT/report.txt")

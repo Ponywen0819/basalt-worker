@@ -8,6 +8,8 @@ and the commands Claude uses to wait for and decide on requests.
 Only the Python standard library is used.
 """
 
+import contextlib
+import fcntl
 import json
 import os
 import re
@@ -24,6 +26,8 @@ HOME = Path(os.environ.get("HOME") or Path.home())
 STATE = Path(os.environ.get("BASALT_STATE_DIR") or HOME / ".cache" / "basalt-dispatch")
 TASKS = STATE / "tasks"
 LOCK = STATE / "lock"
+QUEUE_FILE = STATE / "queue.json"
+QUEUE_LOCK = STATE / "queue.lock"
 CONFIG = Path(os.environ.get("BASALT_GATE_CONFIG") or HOME / ".config" / "basalt" / "gate.json")
 PLUGIN = Path(__file__).resolve().parent.parent
 GATE_JS = PLUGIN / "opencode" / "gate.js"
@@ -32,6 +36,7 @@ MODEL = os.environ.get("BASALT_MODEL", "basalt/Qwen4-35B-A3B")
 MUST_ESCALATE = {"R4", "R5", "R6", "R9"}
 ENDED = {"done", "failed", "cancelled"}
 READY_SEC = 20
+VERIFY_TIMEOUT_SEC = int(os.environ.get("BASALT_VERIFY_TIMEOUT") or 300)
 KEEP_DAYS = 7
 
 DEFAULT_CONFIG = {
@@ -370,6 +375,21 @@ def cmd_precheck(args):
     print(sup)
 
 
+@contextlib.contextmanager
+def state_mutex():
+    """Short-lived exclusive mutex serializing all lock/queue transitions."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    f = open(QUEUE_LOCK, "a+")
+    try:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        finally:
+            f.close()
+
+
 def lock_owner():
     o = read_json(LOCK / "owner.json")
     if o and pid_alive(o.get("pid")):
@@ -377,33 +397,135 @@ def lock_owner():
     return None
 
 
+def read_queue():
+    q = read_json(QUEUE_FILE, [])
+    if isinstance(q, dict):
+        q = q.get("queue", [])
+    return [x for x in q if isinstance(x, str)] if isinstance(q, list) else []
+
+
+def write_queue(q):
+    write_json(QUEUE_FILE, q)
+
+
+def _runner_overrides_from_env():
+    keys = ("OPENCODE_BIN", "BASALT_CLAUDE_BIN", "BASALT_GATE_CONFIG", "BASALT_MODEL",
+            "BASALT_REVIEWER_DEBUG", "BASALT_VERIFY_TIMEOUT", "BASALT_PASS_ENV")
+    return {k: v for k, v in os.environ.items() if k in keys or k.startswith("FAKE_")}
+
+
+def spawn_runner_locked(tid):
+    """Spawn runner for tid and take lock ownership. Caller holds state_mutex and lock is free."""
+    td = tdir(tid)
+    LOCK.mkdir(parents=True, exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FAKE_")}
+    overrides = read_json(td / "runner-overrides.json")
+    if isinstance(overrides, dict):
+        env.update(overrides)
+    env["BASALT_STATE_DIR"] = str(STATE)
+    log = open(td / "runner.log", "ab")
+    try:
+        r = subprocess.Popen(
+            [sys.executable, "-I", str(Path(__file__).resolve()), "runner", tid],
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+            env=env,
+        )
+    finally:
+        log.close()
+    update_meta(tid, status="starting", runner_pid=r.pid)
+    write_json(LOCK / "owner.json", {"id": tid, "pid": r.pid, "time": now_iso()})
+    return r
+
+
+def advance_queue_locked():
+    """Start the next non-cancelled queued task if lock is free. Caller holds state_mutex."""
+    if lock_owner() is not None:
+        return None
+    q = read_queue()
+    while q:
+        nxt = q.pop(0)
+        m = read_json(tdir(nxt) / "meta.json")
+        if not m or m.get("status") != "queued":
+            continue
+        if (tdir(nxt) / "cancel").exists():
+            reason = (tdir(nxt) / "cancel").read_text().strip() or "cancelled"
+            update_meta(nxt, status="cancelled", reason=reason, ended=now_iso(), ended_epoch=time.time())
+            continue
+        write_queue(q)
+        spawn_runner_locked(nxt)
+        return nxt
+    write_queue(q)
+    return None
+
+
+def reconcile_queue_locked():
+    """Clean stale lock from a dead runner (terminating any orphaned opencode) and advance queue."""
+    o = read_json(LOCK / "owner.json")
+    if o and not pid_alive(o.get("pid")):
+        dead_id = o.get("id")
+        if dead_id:
+            dm = read_json(tdir(dead_id) / "meta.json")
+            if dm and dm.get("status") not in ENDED:
+                opid = dm.get("opencode_pid")
+                if opid and pid_alive(opid):
+                    try:
+                        os.kill(int(opid), signal.SIGTERM)
+                    except OSError:
+                        pass
+                    dl = time.time() + 5
+                    while time.time() < dl and pid_alive(opid):
+                        time.sleep(0.1)
+                    if pid_alive(opid):
+                        try:
+                            os.kill(int(opid), signal.SIGKILL)
+                        except OSError:
+                            pass
+                update_meta(dead_id, status="failed", reason="the runner died", ended=now_iso(), ended_epoch=time.time())
+        shutil.rmtree(LOCK, ignore_errors=True)
+    elif LOCK.exists() and o is None:
+        shutil.rmtree(LOCK, ignore_errors=True)
+    if lock_owner() is None:
+        advance_queue_locked()
+
+
+def reconcile_queue():
+    with state_mutex():
+        reconcile_queue_locked()
+
+
+def finish_and_advance(tid):
+    """Release lock held by tid and start the next queued task atomically."""
+    with state_mutex():
+        o = read_json(LOCK / "owner.json")
+        if o is None or o.get("id") == tid:
+            shutil.rmtree(LOCK, ignore_errors=True)
+        reconcile_queue_locked()
+
+
 def cmd_reserve(args):
     tid, pid = args[0], args[1]
     STATE.mkdir(parents=True, exist_ok=True)
     cleanup_old()
-    for _ in range(3):
-        try:
-            LOCK.mkdir()
-            write_json(LOCK / "owner.json", {"id": tid, "pid": int(pid), "time": now_iso()})
-            return
-        except FileExistsError:
-            o = lock_owner()
-            if o:
-                print(f"basalt-dispatch: another task is running: {o.get('id')}", file=sys.stderr)
-                print(o.get("id"))
-                sys.exit(5)
-            shutil.rmtree(LOCK, ignore_errors=True)
-    die("could not take the task lock")
+    with state_mutex():
+        reconcile_queue_locked()
+        o = lock_owner()
+        if o:
+            print(f"basalt-dispatch: another task is running: {o.get('id')}", file=sys.stderr)
+            print(o.get("id"))
+            sys.exit(5)
+        LOCK.mkdir(parents=True, exist_ok=True)
+        write_json(LOCK / "owner.json", {"id": tid, "pid": int(pid), "time": now_iso()})
 
 
 def release_lock(tid):
-    o = read_json(LOCK / "owner.json")
-    if o is None or o.get("id") == tid:
-        shutil.rmtree(LOCK, ignore_errors=True)
+    finish_and_advance(tid)
 
 
 def cmd_release(args):
-    release_lock(args[0])
+    finish_and_advance(args[0])
 
 
 def child_env(tid, m):
@@ -482,8 +604,14 @@ def cmd_launch(args):
         ap.add_argument(o, required=o in ("--id", "--worktree", "--main", "--prompt-file", "--supervisor"))
     ap.add_argument("--in-place", action="store_true")
     ap.add_argument("--no-reviewer", action="store_true")
+    ap.add_argument("--queue", action="store_true")
+    ap.add_argument("--batch")
+    ap.add_argument("--verify")
     a = ap.parse_args(args)
     tid = a.id
+    if a.queue:
+        STATE.mkdir(parents=True, exist_ok=True)
+        cleanup_old()
     cfg = load_config()
     td = tdir(tid)
     g = gdir(tid)
@@ -511,15 +639,39 @@ def cmd_launch(args):
         "reviewer_timeout": cfg["reviewer"]["timeout_sec"], "model": MODEL,
         "supervisor": a.supervisor, "opencode_pid": None, "runner_pid": None,
         "started": now_iso(), "started_epoch": time.time(), "timeout": int(a.timeout or 1800),
-        "approval_wait_sec": 0, "status": "starting", "exit": None, "reason": None,
+        "approval_wait_sec": 0, "status": "queued" if a.queue else "starting", "exit": None, "reason": None,
+        "batch": a.batch or None, "verify": a.verify or None, "verify_timeout": VERIFY_TIMEOUT_SEC,
+        "verify_exit": None, "verify_reason": None,
     }
     write_json(td / "meta.json", m)
-    log = open(td / "runner.log", "ab")
-    r = subprocess.Popen([sys.executable, "-I", str(Path(__file__).resolve()), "runner", tid],
-                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
-                         env={**os.environ, "BASALT_STATE_DIR": str(STATE)})
-    update_meta(tid, runner_pid=r.pid)
-    write_json(LOCK / "owner.json", {"id": tid, "pid": r.pid, "time": now_iso()})
+    write_json(td / "child-env.json", child_env(tid, m))
+    write_json(td / "runner-overrides.json", _runner_overrides_from_env())
+
+    queued_only = False
+    with state_mutex():
+        if a.queue:
+            reconcile_queue_locked()
+            if lock_owner() is None and not read_queue():
+                spawn_runner_locked(tid)
+            else:
+                q = read_queue()
+                q.append(tid)
+                write_queue(q)
+                queued_only = True
+        else:
+            spawn_runner_locked(tid)
+
+    if queued_only:
+        print(f"task:     {tid}")
+        print(f"worktree: {a.worktree}")
+        print("status:   queued")
+        if a.batch:
+            print(f"batch:    {a.batch}")
+            print(f"next:     run 'basalt-dispatch wait --batch {a.batch}' in the background (run_in_background); it returns when a request needs you or all batch tasks end")
+        else:
+            print(f"next:     run 'basalt-dispatch wait {tid}' in the background (run_in_background); it returns when a request needs you or the task ends")
+        return
+
     deadline = time.time() + READY_SEC + 5
     while time.time() < deadline:
         ready = read_json(g / "ready")
@@ -530,7 +682,11 @@ def cmd_launch(args):
                 die(f"the gate plugin is not configured ({', '.join(ready.get('missing') or [])}); task stopped")
             print(f"task:     {tid}")
             print(f"worktree: {a.worktree}")
-            print(f"next:     run 'basalt-dispatch wait {tid}' in the background (run_in_background); it returns when a request needs you or the task ends")
+            if a.batch:
+                print(f"batch:    {a.batch}")
+                print(f"next:     run 'basalt-dispatch wait --batch {a.batch}' (or 'basalt-dispatch wait {tid}') in the background (run_in_background)")
+            else:
+                print(f"next:     run 'basalt-dispatch wait {tid}' in the background (run_in_background); it returns when a request needs you or the task ends")
             return
         if mm.get("status") in ENDED:
             break
@@ -550,20 +706,87 @@ def tail(path, n):
 
 # ----------------------------------------------------------------- runner ---
 
+def stop_group(p):
+    if p.poll() is not None:
+        return
+    try:
+        os.killpg(p.pid, signal.SIGTERM)
+    except OSError:
+        try:
+            p.terminate()
+        except OSError:
+            pass
+    try:
+        p.wait(5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                p.kill()
+            except OSError:
+                pass
+        p.wait(5)
+
+
+def run_verify(tid, m, cenv):
+    """Run the --verify command independently inside the worktree after opencode exits 0."""
+    cmd_str = m.get("verify")
+    if not cmd_str:
+        return {}
+    td = tdir(tid)
+    vtimeout = m.get("verify_timeout") or VERIFY_TIMEOUT_SEC
+    vlog = td / "verify.log"
+    try:
+        with open(vlog, "wb") as vf:
+            vp = subprocess.Popen(
+                ["bash", "-c", cmd_str],
+                cwd=m["worktree"],
+                env=cenv,
+                stdin=subprocess.DEVNULL,
+                stdout=vf,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            deadline = time.time() + vtimeout
+            while True:
+                rc = vp.poll()
+                if rc is not None:
+                    return {"verify_exit": rc, "verify_reason": None}
+                if (td / "cancel").exists():
+                    stop_group(vp)
+                    vrc = vp.poll()
+                    return {"verify_exit": vrc if vrc is not None else -15, "verify_reason": "cancelled during verify"}
+                if time.time() > deadline:
+                    stop_group(vp)
+                    return {"verify_exit": 124, "verify_reason": f"verify timed out after {vtimeout}s"}
+                time.sleep(0.25)
+    except OSError as e:
+        try:
+            vlog.write_text(f"could not run verify command: {e}\n")
+        except OSError:
+            pass
+        return {"verify_exit": 127, "verify_reason": f"could not run verify: {e}"}
+
+
 def cmd_runner(args):
     tid = args[0]
     m = meta(tid)
     td, g = tdir(tid), gdir(tid)
     oc = find_opencode()
     prompt = (td / "prompt.txt").read_text()
+    cenv = read_json(td / "child-env.json") or child_env(tid, m)
     out = open(td / "opencode.out", "wb")
     err = open(td / "opencode.err", "wb")
     cmd = [oc, "run", "--standalone", "--archived", "--auto", "--model", m.get("model") or MODEL, "--title", m["title"], "--", prompt]
+    p = None
     try:
-        p = subprocess.Popen(cmd, cwd=m["worktree"], env=child_env(tid, m), stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+        p = subprocess.Popen(cmd, cwd=m["worktree"], env=cenv, stdin=subprocess.DEVNULL, stdout=out, stderr=err)
     except OSError as e:
+        out.close()
+        err.close()
         update_meta(tid, status="failed", reason=f"could not start opencode: {e}", ended=now_iso(), ended_epoch=time.time())
-        release_lock(tid)
+        finish_and_advance(tid)
         return
     update_meta(tid, opencode_pid=p.pid, status="running")
     start = time.time()
@@ -579,8 +802,14 @@ def cmd_runner(args):
             t = time.time()
             dt, last = t - last, t
             if not ready:
-                ready = (g / "ready").exists()
-                if not ready and t - start > READY_SEC:
+                rinfo = read_json(g / "ready")
+                if rinfo is not None:
+                    if not rinfo.get("ok"):
+                        stop(p)
+                        final = dict(status="failed", exit=p.poll(), reason="gate is not configured: " + ", ".join(rinfo.get("missing") or []))
+                        break
+                    ready = True
+                elif t - start > READY_SEC:
                     stop(p)
                     final = dict(status="failed", exit=p.poll(), reason=f"the gate plugin did not load within {READY_SEC}s")
                     break
@@ -611,9 +840,19 @@ def cmd_runner(args):
                 handle_request(tid, m, s, cfg_timeout)
                 break
             time.sleep(0.5)
+        if final and final.get("status") == "done" and m.get("verify"):
+            vres = run_verify(tid, m, cenv)
+            final.update(vres)
+            if vres.get("verify_reason") == "cancelled during verify":
+                final["status"] = "cancelled"
+                final["reason"] = "cancelled during verify"
     finally:
+        if p is not None and p.poll() is None:
+            stop(p)
+        out.close()
+        err.close()
         update_meta(tid, approval_wait_sec=int(waited), ended=now_iso(), ended_epoch=time.time(), **(final or {"status": "failed", "reason": "runner stopped"}))
-        release_lock(tid)
+        finish_and_advance(tid)
 
 
 def stop(p):
@@ -775,6 +1014,23 @@ def summary(tid):
     lines.append(f"=== {el}s in total, {m.get('approval_wait_sec', 0)}s of it waiting for approvals")
     lines.append(f"=== worktree: {m['worktree']}")
     lines.append("=== " + decision_counts(tid))
+    if m.get("verify"):
+        ve = m.get("verify_exit")
+        if ve == 0:
+            lines.append("=== verify: PASSED (exit 0)")
+        elif ve is not None:
+            extra = f" ({m['verify_reason']})" if m.get("verify_reason") else ""
+            lines.append(f"=== verify: FAILED (exit {ve}){extra}")
+        else:
+            lines.append("=== verify: skipped (opencode did not succeed)")
+        if ve is not None:
+            try:
+                vlines = ANSI.sub("", (tdir(tid) / "verify.log").read_text(errors="replace")).strip().splitlines()
+                vtail = "\n".join(vlines[-40:])[-1200:]
+                if vtail:
+                    lines.append(vtail)
+            except OSError:
+                pass
     lines.append("=== opencode's answer:")
     try:
         lines.append(ANSI.sub("", (tdir(tid) / "opencode.out").read_text(errors="replace")).strip()[-1200:])
@@ -810,19 +1066,61 @@ def decision_counts(tid):
 
 
 def cmd_wait(args):
-    tid = resolve_task(args[0])
-    g = gdir(tid)
+    batch_id = None
+    raw_tids = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--batch":
+            if i + 1 >= len(args) or not args[i + 1]:
+                die("--batch needs a batch id")
+            batch_id = args[i + 1]
+            i += 2
+        elif args[i].startswith("--batch="):
+            batch_id = args[i].split("=", 1)[1]
+            if not batch_id:
+                die("--batch needs a batch id")
+            i += 1
+        elif args[i].startswith("-"):
+            die(f"unknown option for wait: {args[i]}")
+        else:
+            raw_tids.append(args[i])
+            i += 1
+    if batch_id and raw_tids:
+        die("wait: use either --batch BATCH_ID or explicit TASK IDs, not both")
+    if batch_id:
+        matched = [m for m in all_meta() if m.get("batch") == batch_id]
+        matched.sort(key=lambda m: (m.get("started_epoch") or 0, m.get("id") or ""))
+        tids = [m["id"] for m in matched]
+        if not tids:
+            die(f"no tasks found for batch: {batch_id}")
+    else:
+        if not raw_tids:
+            die("usage: basalt-dispatch wait TASK [TASK...] | basalt-dispatch wait --batch BATCH_ID")
+        seen = set()
+        tids = []
+        for arg in raw_tids:
+            tid = resolve_task(arg)
+            if tid not in seen:
+                seen.add(tid)
+                tids.append(tid)
+
     me = os.getpid()
     spec = f"{me}:{proc_start(me)}"
-    write_json(g / "waiter", {"pid": me, "spec": spec, "time": now_iso()})
+    waiter_rec = {"pid": me, "spec": spec, "time": now_iso()}
+    for tid in tids:
+        m0 = read_json(tdir(tid) / "meta.json", {})
+        if m0.get("status") not in ENDED:
+            write_json(gdir(tid) / "waiter", waiter_rec)
 
     def cleanup(*_):
-        w = read_json(g / "waiter")
-        if w and w.get("pid") == me:
-            try:
-                (g / "waiter").unlink()
-            except OSError:
-                pass
+        for tid in tids:
+            wf = gdir(tid) / "waiter"
+            w = read_json(wf)
+            if w and w.get("pid") == me:
+                try:
+                    wf.unlink()
+                except OSError:
+                    pass
 
     def on_signal(signum, _frame):
         cleanup()
@@ -830,27 +1128,71 @@ def cmd_wait(args):
 
     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(s, on_signal)
+
+    rewait_cmd = f"basalt-dispatch wait --batch {batch_id}" if batch_id else f"basalt-dispatch wait {' '.join(tids)}"
     try:
         while True:
-            nc = needs_claude(tid)
-            if nc:
-                print(f"=== task {tid}: {len(nc)} request(s) need your decision (opencode is paused on them)")
-                for s in nc:
-                    print(describe(tid, s))
-                print(f"=== decide each: 'basalt-dispatch approve {tid} SEQ --note WHY', "
-                      f"'basalt-dispatch deny {tid} SEQ \"instruction for the model\"', or "
-                      f"'basalt-dispatch ask {tid} SEQ --note WHY' before asking the user. "
-                      f"Then run 'basalt-dispatch wait {tid}' in the background again.")
-                sys.exit(3)
-            m = read_json(tdir(tid) / "meta.json", {})
-            if m.get("status") in ENDED:
-                print(summary(tid))
-                sys.exit(0 if m["status"] == "done" else 1)
-            if m.get("runner_pid") and not pid_alive(m["runner_pid"]) and m.get("status") not in ENDED:
-                update_meta(tid, status="failed", reason="the runner died", ended=now_iso(), ended_epoch=time.time())
-                release_lock(tid)
+            need_reconcile = False
+            dead_runners = []
+            metas = []
+            for tid in tids:
+                m = read_json(tdir(tid) / "meta.json", {})
+                metas.append((tid, m))
+                st = m.get("status")
+                if st not in ENDED:
+                    if m.get("runner_pid") and st != "queued" and not pid_alive(m["runner_pid"]):
+                        need_reconcile = True
+                        dead_runners.append(tid)
+                    elif st == "queued" and lock_owner() is None:
+                        need_reconcile = True
+            if need_reconcile:
+                reconcile_queue()
+                for tid in dead_runners:
+                    dm = read_json(tdir(tid) / "meta.json", {})
+                    if dm.get("status") not in ENDED:
+                        update_meta(tid, status="failed", reason="the runner died", ended=now_iso(), ended_epoch=time.time())
+                        finish_and_advance(tid)
                 continue
-            time.sleep(1)
+
+            escalated = []
+            for tid in tids:
+                nc = needs_claude(tid)
+                if nc:
+                    escalated.append((tid, nc))
+            if escalated:
+                for tid, nc in escalated:
+                    print(f"=== task {tid}: {len(nc)} request(s) need your decision (opencode is paused on them)")
+                    for s in nc:
+                        print(describe(tid, s))
+                    if len(tids) == 1 and not batch_id:
+                        print(f"=== decide each: 'basalt-dispatch approve {tid} SEQ --note WHY', "
+                              f"'basalt-dispatch deny {tid} SEQ \"instruction for the model\"', or "
+                              f"'basalt-dispatch ask {tid} SEQ --note WHY' before asking the user. "
+                              f"Then run '{rewait_cmd}' in the background again.")
+                    else:
+                        print(f"=== decide each: 'basalt-dispatch approve {tid} SEQ --note WHY', "
+                              f"'basalt-dispatch deny {tid} SEQ \"instruction for the model\"', or "
+                              f"'basalt-dispatch ask {tid} SEQ --note WHY' before asking the user.")
+                if len(tids) > 1 or batch_id:
+                    print(f"=== then run '{rewait_cmd}' in the background again.")
+                sys.exit(3)
+
+            if all(m.get("status") in ENDED for _, m in metas):
+                if len(tids) == 1 and not batch_id:
+                    print(summary(tids[0]))
+                    sys.exit(0 if metas[0][1].get("status") == "done" else 1)
+                counts = {"done": 0, "failed": 0, "cancelled": 0}
+                for _, m in metas:
+                    st = m.get("status")
+                    if st in counts:
+                        counts[st] += 1
+                label = f"batch {batch_id}" if batch_id else f"{len(tids)} tasks"
+                print(f"=== {label}: {counts['done']}/{len(tids)} done, {counts['failed']} failed, {counts['cancelled']} cancelled")
+                for tid in tids:
+                    print()
+                    print(summary(tid))
+                sys.exit(0 if counts["done"] == len(tids) else 1)
+            time.sleep(0.5)
     finally:
         cleanup()
 
@@ -985,9 +1327,14 @@ def cmd_ask(args):
 
 def cancel(tid, reason="cancelled"):
     td = tdir(tid)
-    m = meta(tid)
-    if m.get("status") in ENDED:
-        return m
+    with state_mutex():
+        m = meta(tid)
+        if m.get("status") in ENDED:
+            return m
+        if m.get("status") == "queued":
+            q = [x for x in read_queue() if x != tid]
+            write_queue(q)
+            return update_meta(tid, status="cancelled", reason=reason, ended=now_iso(), ended_epoch=time.time())
     (td / "cancel").write_text(reason + "\n")
     deadline = time.time() + 20
     while time.time() < deadline and m.get("runner_pid") and pid_alive(m["runner_pid"]):
@@ -1000,7 +1347,9 @@ def cancel(tid, reason="cancelled"):
             except OSError:
                 pass
         m = update_meta(tid, status="cancelled", reason=reason, ended=now_iso(), ended_epoch=time.time())
-        release_lock(tid)
+        finish_and_advance(tid)
+    else:
+        reconcile_queue()
     return m
 
 
@@ -1044,6 +1393,22 @@ def cmd_log(args):
             print(f"=== reviewer error on #{e.get('seq')}: {e.get('error')}")
     except (OSError, ValueError):
         pass
+    if m.get("verify"):
+        ve = m.get("verify_exit")
+        if ve == 0:
+            vstatus = "PASSED (exit 0)"
+        elif ve is not None:
+            extra = f" ({m['verify_reason']})" if m.get("verify_reason") else ""
+            vstatus = f"FAILED (exit {ve}){extra}"
+        else:
+            vstatus = "skipped"
+        print(f"=== verify: {vstatus} ({m['verify']})")
+        try:
+            vfull = ANSI.sub("", (tdir(tid) / "verify.log").read_text(errors="replace")).strip()
+            if vfull:
+                print(vfull)
+        except OSError:
+            pass
     print("=== opencode output:")
     try:
         print(ANSI.sub("", (tdir(tid) / "opencode.out").read_text(errors="replace")).strip())
@@ -1091,7 +1456,8 @@ def cmd_status(_args):
         for _, st in reqs:
             by[st] = by.get(st, 0) + 1
         sup = "online" if spec_alive(m.get("supervisor", "")) else "offline"
-        print(f"  {m['id']}: {m['status']}, supervisor {sup}, waiter {'yes' if waiter_alive(m['id']) else 'no'}"
+        batch_part = f", batch {m['batch']}" if m.get("batch") else ""
+        print(f"  {m['id']}: {m['status']}{batch_part}, supervisor {sup}, waiter {'yes' if waiter_alive(m['id']) else 'no'}"
               + (", open requests: " + ", ".join(f"{k} {v}" for k, v in by.items()) if by else ""))
     if not shown:
         print("  no running tasks")
@@ -1129,7 +1495,9 @@ def cmd_stop_hook(_args):
             problems.append(f"task {tid} has request(s) {', '.join(map(str, nc))} waiting for your decision: decide with "
                             f"'basalt-dispatch approve|deny {tid} SEQ ...', or mark with 'basalt-dispatch ask {tid} SEQ --note ...' and then ask the user.")
         if not waiter_alive(tid):
-            problems.append(f"task {tid} is still running but nothing is waiting on it: run 'basalt-dispatch wait {tid}' with run_in_background before ending your turn.")
+            st_label = "queued" if m.get("status") == "queued" else "still running"
+            wcmd = f"basalt-dispatch wait --batch {m['batch']}" if m.get("batch") else f"basalt-dispatch wait {tid}"
+            problems.append(f"task {tid} is {st_label} but nothing is waiting on it: run '{wcmd}' with run_in_background before ending your turn.")
     if problems:
         print(json.dumps({"decision": "block", "reason": "basalt: " + " ".join(problems)}))
 
@@ -1146,7 +1514,8 @@ def cmd_session_info(_args):
             continue
         reqs = open_requests(m["id"])
         nu = [s for s, st in reqs if st == "needs-user"]
-        lines.append(f"basalt task {m['id']} is {m['status']}" + (f"; request(s) {', '.join(map(str, nu))} are waiting for the user's answer" if nu else "")
+        batch_part = f" (batch {m['batch']})" if m.get("batch") else ""
+        lines.append(f"basalt task {m['id']} is {m['status']}{batch_part}" + (f"; request(s) {', '.join(map(str, nu))} are waiting for the user's answer" if nu else "")
                      + f" (see 'basalt-dispatch pending {m['id']}').")
     print("\n".join(lines))
 

@@ -13,7 +13,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const VERSION = "0.3.1";
+const VERSION = "0.4.0";
 const POLL_MS = 500;
 const SUPERVISOR_CHECK_MS = 5000;
 const DIFF_MAX = 8 * 1024;

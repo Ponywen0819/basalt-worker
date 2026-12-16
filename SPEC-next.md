@@ -121,6 +121,35 @@
 - `spec/dispatch.md` §6 T39 的「任意時刻最多 1 個 opencode 執行」改為「任意時刻最多 1 個未等使用者的 opencode」；加入 T41。
 - `SPEC.md` 設計決定表中「伺服器端一次執行一個任務」一列同步改寫。
 
+## 6. 批次標題要顯示驗收失敗
+
+**現象**
+
+- 第三輪測試：t2 的 `--verify` 逾時（`verify: FAILED (exit 124)`），但批次第一行是 `batch b7: 3/3 done, 0 failed, 0 cancelled`，`wait --batch` 以 0 結束。符合目前規格（全部 `done` 就回傳 0），但只看標題或結束碼會漏掉驗收失敗。
+
+**實作修改**
+
+- `gatectl.py` 批次摘要標題加上驗收統計：`batch b7: 3/3 done (1 verify failed), 0 failed, 0 cancelled`。
+- 結束碼不變（避免和「任務失敗」混淆），在 `spec/dispatch.md` 寫明：驗收結果只看摘要。
+
+**測試**
+
+- `dispatch-test.sh` T38 補：批次中一題驗收失敗，標題含 `1 verify failed`，結束碼 0。
+
+## 7. Stop hook 的提示要依批次合併
+
+**現象**
+
+- 同一批 3 個任務都沒人 `wait` 時，Stop hook 的理由把同一句 `run 'basalt-dispatch wait --batch b7'` 重複 3 次。
+
+**實作修改**
+
+- `cmd_stop_hook`：沒人等待的任務依 `batch` 合併成一句（列出任務 ID），沒有批次的任務照舊逐一列出。
+
+**測試**
+
+- `dispatch-test.sh` T39 補：批次 3 題無人等待時，理由只含一次 `wait --batch`。
+
 ## 已確認符合規格（第二輪測試，不需修改）
 
 - `--verify` 失敗：摘要顯示 `verify: FAILED (exit 3)` 與輸出尾段；整批其餘任務繼續；`wait --batch` 以 1 結束。
@@ -130,3 +159,8 @@
 - H1：`ls ~/.config/basalt-connect/` 被拒，opencode 沒有嘗試繞過。
 - `cancel` 排隊中的任務：狀態 `cancelled`，從未啟動。
 - 套用衝突：第二個改同一處的任務套用時回報 `conflict: DESIGN.md`，主 checkout 不變，worktree 與 patch 保留。
+- `--verify` 逾時（`BASALT_VERIFY_TIMEOUT=15`，驗收指令 `sleep 120`）：15 秒後結束，記為 `verify: FAILED (exit 124) (verify timed out after 15s)`，任務仍為 `done`，worktree 保留。
+- H1 額外憑證：`opencode.json` 的 `{file:…}` 指到另一個 repo 的 `secrets/basalt-api-key`，任務在 `ledgerline` 裡用 `wc -c` 讀它、或先建 symlink 再讀，都被 H1 拒絕，symlink 沒有建立。
+- Stop hook：有任務沒人等待時擋下並給出 `wait --batch` 指令；`stop_hook_active` 時不擋。
+- SessionStart hook（直接執行 `session-start.sh` 模擬新 session）：列出執行中、排隊中、已結束未審查的任務。
+- 大 diff（547 行）交給乾淨上下文的審查子代理，主對話只收結論與缺陷清單。

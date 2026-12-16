@@ -75,7 +75,7 @@ flowchart TD
 | R2 | 送審 | edit 或 write 的路徑在範圍外（`/tmp/opencode` 除外） |
 | R3 | 送審 | shell 的 `workdir` 在範圍外 |
 | R4 | 送審 | 用使用者金鑰登入別台機器：`ssh`、`scp`、`sftp`、`slogin`；`rsync` 連到遠端或經 ssh |
-| R5 | 送審 | 改 git 共用狀態（唯讀的 `config --get/--list` 與預演的 `clean -n/--dry-run` 除外）：`push`、`remote`、`config`、`worktree`、`clean`、`switch`、`reset --hard`、切換分支的 `checkout` |
+| R5 | 送審 | 改 git 共用狀態（唯讀的 `config --get/--list`、預演的 `clean -n/--dry-run`、唯讀的 `remote`／`remote -v`／`remote --verbose`／`remote get-url`／`remote show` 與 `worktree list` 除外）：`push`、`remote`、`config`、`worktree`、`clean`、`switch`、`reset --hard`、切換分支的 `checkout` |
 | R6 | 送審 | 系統與程序：`sudo`、`su`、`doas`、`systemctl`、`service`、`launchctl`、`kill`、`pkill`、`killall`、`crontab`、`reboot`、`shutdown`；對範圍外的 `chmod`、`chown`、`chgrp` |
 | R7 | 送審 | shell 寫入範圍外（`/tmp/opencode` 除外）；`cd` 或 `git -C` 到範圍外 |
 | R8 | 送審 | 無法靜態判斷的 shell：`$( )`、反引號、`<( )`、`>( )`、heredoc、背景 `&`、`bash -c` 這類、`eval`、`xargs`、`exec`、`source`、`.`、沒有目標的重導向 |
@@ -98,15 +98,15 @@ flowchart TD
 |---|---|
 | 讀取與搜尋 | `cd`、`ls`、`cat`、`head`、`tail`、`wc`、`grep`、`rg`、`diff`、`pwd`、`sort`、`uniq`、`cut`、`tr`、`basename`、`dirname`；不執行指令、不刪檔、不寫檔的 `find`；不寫檔、不執行指令的 `sed` |
 | 檔案操作 | `echo`、`printf`、`mkdir`、`touch`、`cp`、`mv`、`rm`；目標全在範圍內的 `chmod` |
-| git | `status`、`diff`、`log`、`show`、`add`、`clone`、`fetch`；唯讀的 `config`（`--get`/`--get-all`/`--get-regexp`/`--list`/`-l`，無寫入旗標且不指到範圍外檔案）；預演的 `clean`（`-n`/`--dry-run` 且不含 `-f`/`--force`） |
+| git | `status`、`diff`、`log`、`show`、`add`、`clone`、`fetch`；唯讀的 `config`（`--get`/`--get-all`/`--get-regexp`/`--list`/`-l`，無寫入旗標且不指到範圍外檔案）；預演的 `clean`（`-n`/`--dry-run` 且不含 `-f`/`--force`）；唯讀的 `remote`（不帶參數、`-v`/`--verbose`、`remote get-url`、`remote show`）；`worktree list` |
 | 下載 | `curl`、`wget`（不上傳） |
 | 套件 | `npm install`、`npm i`、`npm test`；`pip`／`pip3`／`python -m pip` 的 `install`（不帶全域參數） |
-| 建置與測試 | `python --version`／`-V`、`python -m pytest`、`python -m unittest`、`python -m <範圍內模組>`（對應目前目錄下範圍內存在的 `<top>.py` 或 `<top>/__init__.py`）、執行範圍內的 Python 檔；`pytest`；`go build`、`go test`、`go vet`、`go get` |
+| 建置與測試 | `python --version`／`-V`、`python -m pytest`、`python -m unittest`、`python -m <範圍內模組>`（對應目前目錄下範圍內存在的 `<top>.py` 或 `<top>/__init__.py`）、執行範圍內的 Python 檔；`pytest`；`go build`、`go test`、`go vet`、`go get`；`sh -n`／`bash -n`（含 `dash`／`zsh` 只帶 `-n` 語法檢查且檔案參數皆在範圍內） |
 
 判斷方式：
 
 - shell 指令依 `&&`、`||`、`;`、`|`、換行拆段，引號與跳脫照 shell 的規則；`cd` 改變後續各段的目錄。用 opencode 傳來的完整指令判斷，不用它拆好的段落。
-- 路徑以 `workdir` 為基準轉成絕對路徑，展開 `~`、`$HOME`，解開 `..` 與符號連結；字面路徑與解開後的路徑都在 worktree 之下才算範圍內。用到 `~` 或 `$` 的字一律算範圍外。
+- 路徑以 `workdir` 為基準轉成絕對路徑，展開 `~`、`$HOME`，解開 `..` 與符號連結；字面路徑與解開後的路徑都在 worktree 之下才算範圍內。用到 `~` 或 `$` 的字一律算範圍外。含變數的路徑在展開 `~`／`$HOME` 後，只用變數之前的絕對字面前綴與目前 `cwd` 比對 H1／H2（不以 worktree 基準解析後套用 H1／H2）；無法確定的寫入目標依 R7／R8 送審，不硬性拒絕。
 - 比對順序：H 規則 → U1 → R 規則 → P 規則；都不符合就送審（R13），任何情況都不預設放行。
 - 一個指令符合多條 R 規則時，`rule` 優先取必升級規則（R4、R5、R6、R9），否則取編號最小的。
 
@@ -212,6 +212,7 @@ flowchart TD
 | T35 | `find . -type f \| sort \| uniq`、`python3 --version`、`python3 -m <範圍內套件>`、範圍內 `chmod +x .githooks/pre-commit`；以及 `python3 -m http.server`、`python3 -c "print(1)"`、`chmod +x /tmp/x` | 前四項 P2 放行；後三項分別落入 R13、R8、R6 送審 |
 | T36 | `git config --get core.hooksPath`、`git config --list`、`git clean -n`、`git clean -nd`；以及 `git config core.hooksPath .githooks`、`git config --unset user.name`、`git clean -fd`、`git clean -n -f`、`git clean -nf` | 前四項 P2 放行；後五項 R5 送審 |
 | T37 | 任務內核准 `git config core.hooksPath .githooks` 後，同 `cwd` 執行 `chmod +x .githooks/pre-commit && git config core.hooksPath .githooks`；換 `cwd` 或換任務執行同指令；快取嘗試繞過 H1／H2 或 R8 動態指令 | 第一項直接放行不再觸發 R5；換 `cwd` 或換任務仍觸發 R5；H1／H2 不受快取影響，R8 不快取 |
+| T40 | 含變數寫入目標（`d=$(mktemp -d /tmp/opencode/x.XXXX); echo a > "$d/f"`、`echo a > "$X/f"`、`cp a "$OUT/"`）與 `$HOME`／`~` 保護或憑證路徑（`echo a > "$HOME/.config/basalt/gate.json"`、`cat "$HOME/.ssh/id_ed25519"`）；`sh -n .githooks/commit-msg`、`bash -n scripts/a.sh` 與 `sh -n -c "x"`、`sh script.sh`；`git remote`、`git remote -v`、`git remote get-url origin`、`git worktree list` 與 `git remote add x y`、`git remote set-url origin z`、`git worktree add ../x` | 含變數目標不觸發 H2 而依 R8／R7 送審，`$HOME`／`~` 保護與憑證路徑仍分別觸發 H2／H1；`sh -n`／`bash -n`（範圍內檔案）由 P2 放行，`sh -n -c` 與 `sh script.sh` 不放行（R8／R13）；唯讀 `git remote` 與 `worktree list` 由 P2 放行，修改型 `remote`／`worktree` 仍為 R5 |
 
 ## 7. 限制
 

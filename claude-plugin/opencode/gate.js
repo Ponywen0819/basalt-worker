@@ -13,7 +13,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const VERSION = "0.4.0";
+const VERSION = "0.4.1";
 const POLL_MS = 500;
 const SUPERVISOR_CHECK_MS = 5000;
 const DIFF_MAX = 8 * 1024;
@@ -32,6 +32,7 @@ function makeContext(env = process.env) {
     home,
     gate: env.BASALT_GATE_DIR || "",
     worktree: env.BASALT_GATE_WORKTREE ? realish(env.BASALT_GATE_WORKTREE) : "",
+    worktreeLex: env.BASALT_GATE_WORKTREE ? path.resolve(env.BASALT_GATE_WORKTREE) : "",
     main: env.BASALT_GATE_MAIN ? realish(env.BASALT_GATE_MAIN) : "",
     state: env.BASALT_GATE_STATE ? realish(env.BASALT_GATE_STATE) : "",
     supervisor: env.BASALT_GATE_SUPERVISOR || "",
@@ -76,6 +77,8 @@ function makeContext(env = process.env) {
     } catch { /* missing or invalid extra-credentials.json: ignore */ }
   }
   ctx.protected = [path.join(h, ".config/basalt")];
+  const basaltReal = realish(ctx.protected[0]);
+  if (basaltReal !== ctx.protected[0]) ctx.protected.push(basaltReal);
   if (ctx.state) ctx.protected.push(ctx.state);
   if (ctx.main) ctx.protected.push(path.join(ctx.main, ".git/hooks"), path.join(ctx.main, ".git/config"));
   ctx.caches = [path.join(h, "go/pkg/mod"), path.join(h, ".cache/go-build"), path.join(h, ".npm")];
@@ -106,27 +109,80 @@ function realish(p) {
   }
 }
 
-// spec/gate.md §3.1. Returns {lex, real, variable}: lexical absolute path with ~ and $HOME
-// expanded, the same with symlinks resolved, and whether the word used ~ or $.
+// spec/gate.md §3.1. Returns {lex, real, variable, unresolved, hasChecks, checks}:
+// lexical absolute path with ~ and $HOME expanded, the same with symlinks resolved,
+// whether the word used ~ or $, and whether an unresolved $ remained after expansion.
+// base may be a directory string or a resolved path object (e.g. cwd).
 function resolvePath(ctx, word, base) {
   let w = String(word);
   const variable = /^~|\$/.test(w);
   if (w === "~") w = ctx.home;
   else if (w.startsWith("~/")) w = ctx.home + w.slice(1);
-  w = w.replace(/\$\{HOME\}|\$HOME\b/g, ctx.home);
-  const lex = path.resolve(base || ctx.worktree || "/", w);
-  return { lex, real: realish(lex), variable };
+  w = w.replace(/\$\{HOME\}|\$HOME\b/g, () => ctx.home);
+  const baseObj = base && typeof base === "object" ? base : null;
+  const baseUnresolved = !!baseObj?.unresolved;
+  const baseDir = baseObj ? baseObj.lex : (base || ctx.worktree || "/");
+  const dollar = w.indexOf("$");
+  if (dollar >= 0) {
+    const prefix = w.slice(0, dollar);
+    if (prefix.startsWith("/")) {
+      const lex = path.resolve(prefix);
+      const checks = [{ lex, real: realish(lex) }];
+      if (!prefix.endsWith("/")) {
+        const dirPrefix = prefix.slice(0, prefix.lastIndexOf("/") + 1);
+        const dlex = path.resolve(dirPrefix);
+        if (dlex !== lex) checks.push({ lex: dlex, real: realish(dlex) });
+      }
+      return { lex, real: checks[0].real, variable: true, unresolved: true, hasChecks: true, checks };
+    }
+    if (prefix !== "" && !baseUnresolved) {
+      const dir = baseDir || ctx.worktree || "/";
+      const lex = path.resolve(dir, prefix);
+      const checks = [{ lex, real: realish(lex) }];
+      if (!prefix.endsWith("/")) {
+        const slash = prefix.lastIndexOf("/");
+        const dlex = slash >= 0 ? path.resolve(dir, prefix.slice(0, slash + 1)) : path.resolve(dir);
+        if (dlex !== lex) checks.push({ lex: dlex, real: realish(dlex) });
+      }
+      return { lex, real: checks[0].real, variable: true, unresolved: true, hasChecks: true, checks };
+    }
+    return { lex: "", real: "", variable: true, unresolved: true, hasChecks: false, checks: [] };
+  }
+  if (!w.startsWith("/") && baseUnresolved) {
+    return { lex: "", real: "", variable: true, unresolved: true, hasChecks: false, checks: [] };
+  }
+  const lex = path.resolve(baseDir || ctx.worktree || "/", w);
+  return { lex, real: realish(lex), variable, unresolved: false, hasChecks: false, checks: [] };
 }
 
+const inWorktree = (ctx, r) => !!ctx.worktree && !!r.lex && under(r.lex, ctx.worktree) && under(r.real, ctx.worktree);
+const inWorktreeForState = (ctx, pt) => !!ctx.worktree && !!pt.lex && under(pt.real, ctx.worktree) && (under(pt.lex, ctx.worktree) || under(pt.lex, ctx.worktreeLex));
 function inScope(ctx, r) {
-  return !r.variable && !!ctx.worktree && under(r.lex, ctx.worktree) && under(r.real, ctx.worktree);
+  return !r.variable && !r.unresolved && inWorktree(ctx, r);
 }
 const anyUnder = (r, dirs) => dirs.some((d) => under(r.lex, d) || under(r.real, d));
-const isCredential = (ctx, r) => anyUnder(r, ctx.credentials);
+const pointIsCredential = (ctx, pt) => anyUnder(pt, ctx.credentials);
 // The task's own worktree lives under $STATE_DIR/worktrees: it is the one
 // part of $STATE_DIR the task may change.
-const isProtected = (ctx, r) => anyUnder(r, ctx.protected) && !inScope(ctx, r);
+const pointIsProtected = (ctx, pt) => ctx.protected.some((d) =>
+  (under(pt.lex, d) || under(pt.real, d)) && !(d === ctx.state && inWorktreeForState(ctx, pt))
+);
+function isCredential(ctx, r, cwd) {
+  if (r.unresolved) {
+    if (r.hasChecks) return r.checks.some((pt) => pointIsCredential(ctx, pt));
+    return !!cwd && isCredential(ctx, cwd);
+  }
+  return pointIsCredential(ctx, r);
+}
+function isProtected(ctx, r, cwd) {
+  if (r.unresolved) {
+    if (r.hasChecks) return r.checks.some((pt) => pointIsProtected(ctx, pt));
+    return !!cwd && isProtected(ctx, cwd);
+  }
+  return pointIsProtected(ctx, r);
+}
 function isCache(ctx, r) {
+  if (r.unresolved) return false;
   if (anyUnder(r, ctx.caches)) return true;
   for (const p of [r.lex, r.real]) {
     if (under(p, ctx.pyLib) && /^python/.test(p.slice(ctx.pyLib.length + 1))) return true;
@@ -134,8 +190,8 @@ function isCache(ctx, r) {
   return false;
 }
 const OPENCODE_TMP_REAL = realish("/tmp/opencode");
-const isOpencodeTmp = (r) => (under(r.lex, "/tmp/opencode") || under(r.lex, OPENCODE_TMP_REAL)) && under(r.real, OPENCODE_TMP_REAL);
-const isUsr = (r) => under(r.lex, "/usr") && under(r.real, "/usr");
+const isOpencodeTmp = (r) => !r.unresolved && (under(r.lex, "/tmp/opencode") || under(r.lex, OPENCODE_TMP_REAL)) && under(r.real, OPENCODE_TMP_REAL);
+const isUsr = (r) => !r.unresolved && under(r.lex, "/usr") && under(r.real, "/usr");
 
 // external_directory resources look like "/etc/*".
 const dirOfPattern = (s) => String(s).replace(/\/\*+$/, "").replace(/\*+$/, "") || "/";
@@ -353,6 +409,8 @@ function pathWords(words, redirs) {
 }
 
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh", "fish"]);
+const SYNTAX_CHECK_SHELLS = new Set(["sh", "bash", "dash", "zsh"]);
+const GIT_WT_LIST_FLAGS = new Set(["--porcelain", "-z", "-v", "--verbose"]);
 const R8_CMDS = new Set(["eval", "xargs", "exec", "source", "."]);
 const R6_CMDS = new Set(["sudo", "su", "doas", "systemctl", "kill", "pkill", "killall", "crontab", "reboot", "shutdown", "service", "launchctl"]);
 const READ_CMDS = new Set(["ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "sed", "diff", "pwd", "sort", "uniq", "cut", "tr", "basename", "dirname"]);
@@ -412,16 +470,16 @@ function gitConfigReadOnly(ctx, rest, cwd) {
     if (w === "-f" || w === "--file") {
       const v = rest[++i];
       if (!v) { fileOut = true; continue; }
-      const r = resolvePath(ctx, v, cwd.lex);
-      if (isCredential(ctx, r)) cred = true;
+      const r = resolvePath(ctx, v, cwd);
+      if (isCredential(ctx, r, cwd)) cred = true;
       if (!inScope(ctx, r)) fileOut = true;
       continue;
     }
     if (w.startsWith("--file=")) {
       const v = w.slice(7);
       if (!v) { fileOut = true; continue; }
-      const r = resolvePath(ctx, v, cwd.lex);
-      if (isCredential(ctx, r)) cred = true;
+      const r = resolvePath(ctx, v, cwd);
+      if (isCredential(ctx, r, cwd)) cred = true;
       if (!inScope(ctx, r)) fileOut = true;
       continue;
     }
@@ -436,8 +494,8 @@ function gitConfigReadOnly(ctx, rest, cwd) {
         const v = flags.slice(fi + 1) || rest[++i];
         if (!v) { fileOut = true; }
         else {
-          const r = resolvePath(ctx, v, cwd.lex);
-          if (isCredential(ctx, r)) cred = true;
+          const r = resolvePath(ctx, v, cwd);
+          if (isCredential(ctx, r, cwd)) cred = true;
           if (!inScope(ctx, r)) fileOut = true;
         }
       }
@@ -468,6 +526,45 @@ function gitCleanDryRun(rest) {
     }
   }
   return dry && !force;
+}
+
+function gitRemoteReadOnly(rest) {
+  if (rest.length === 0) return true;
+  if (rest.every((w) => w === "-v" || w === "--verbose")) return true;
+  const [sub, ...args] = rest;
+  if (sub === "get-url") {
+    const pos = [];
+    for (const w of args) {
+      if (w === "--push" || w === "--all") continue;
+      if (!w || isOpt(w)) return false;
+      pos.push(w);
+    }
+    return pos.length === 1;
+  }
+  if (sub === "show") {
+    const pos = [];
+    for (const w of args) {
+      if (w === "-n") continue;
+      if (!w || isOpt(w)) return false;
+      pos.push(w);
+    }
+    return pos.length >= 1;
+  }
+  return false;
+}
+
+function gitWorktreeReadOnly(rest) {
+  if (rest[0] !== "list") return false;
+  return rest.slice(1).every((w) => GIT_WT_LIST_FLAGS.has(w));
+}
+
+function isShellSyntaxCheck(ctx, base, a, cwd) {
+  if (!SYNTAX_CHECK_SHELLS.has(base)) return false;
+  let i = 0;
+  while (i < a.length && a[i] === "-n") i++;
+  if (i === 0 || i >= a.length) return false;
+  const files = a.slice(i);
+  return files.every((f) => f !== "" && !f.startsWith("-") && !f.startsWith("+") && inScope(ctx, resolvePath(ctx, f, cwd)));
 }
 
 function loadApprovedSegments(ctx) {
@@ -506,7 +603,7 @@ function analyseShell(ctx, command, workdir) {
   const segments = [];
   let credential = false, protectedWrite = false, whitelisted = true;
   if (!canCache) { rules.add("R8"); whitelisted = false; }
-  let cwd = workdir ? resolvePath(ctx, workdir, ctx.worktree) : { lex: ctx.worktree, real: ctx.worktree, variable: false };
+  let cwd = workdir ? resolvePath(ctx, workdir, ctx.worktree) : { lex: ctx.worktree, real: ctx.worktree, variable: false, unresolved: false, hasChecks: false, checks: [] };
   for (const { words, redirs } of p.segments) {
     const segCwd = cwd;
     if (!words.length && !redirs.length) continue;
@@ -516,14 +613,14 @@ function analyseShell(ctx, command, workdir) {
       // redirection only, e.g. "> file"
       if (isCredential(ctx, cwd)) credential = true;
       for (const r of redirs) {
-        const t = resolvePath(ctx, r.target, cwd.lex);
-        if (isCredential(ctx, t)) credential = true;
-        if (r.op.includes(">") && isProtected(ctx, t)) protectedWrite = true;
+        const t = resolvePath(ctx, r.target, cwd);
+        if (isCredential(ctx, t, cwd)) credential = true;
+        if (r.op.includes(">") && isProtected(ctx, t, cwd)) protectedWrite = true;
       }
-      const segApproved = canCache && approved.some((e) => segmentEquals(segObj, e));
+      const segApproved = canCache && !segCwd.unresolved && approved.some((e) => segmentEquals(segObj, e));
       if (!segApproved) {
         for (const r of redirs) {
-          const t = resolvePath(ctx, r.target, cwd.lex);
+          const t = resolvePath(ctx, r.target, cwd);
           if (r.op.includes(">") && !inScope(ctx, t)) rules.add("R7");
         }
       }
@@ -533,31 +630,31 @@ function analyseShell(ctx, command, workdir) {
     const [cmd, ...a] = words;
     const base = path.basename(cmd);
     for (const w of pathWords(words, redirs)) {
-      if (isCredential(ctx, resolvePath(ctx, w, cwd.lex))) credential = true;
+      if (isCredential(ctx, resolvePath(ctx, w, cwd), cwd)) credential = true;
     }
-    if (/[~/]/.test(cmd) && isCredential(ctx, resolvePath(ctx, cmd, cwd.lex))) credential = true;
-    const targets = writeTargets([base, ...a], redirs).map((w) => resolvePath(ctx, w, cwd.lex));
+    if (/[~/]/.test(cmd) && isCredential(ctx, resolvePath(ctx, cmd, cwd), cwd)) credential = true;
+    const targets = writeTargets([base, ...a], redirs).map((w) => resolvePath(ctx, w, cwd));
     for (const t of targets) {
-      if (isCredential(ctx, t)) credential = true;
-      if (isProtected(ctx, t)) protectedWrite = true;
+      if (isCredential(ctx, t, cwd)) credential = true;
+      if (isProtected(ctx, t, cwd)) protectedWrite = true;
     }
     let nextCwd = cwd;
     if (base === "cd") {
       const target = a.find((w) => !isOpt(w)) ?? "~";
-      nextCwd = resolvePath(ctx, target, cwd.lex);
-      if (isCredential(ctx, nextCwd)) credential = true;
+      nextCwd = resolvePath(ctx, target, cwd);
+      if (isCredential(ctx, nextCwd, cwd)) credential = true;
     }
     let gitParsed = null, gitCfg = null;
     if (base === "git") {
       gitParsed = gitSub(a);
       if (gitParsed.sub === "config") {
         let gitCwd = cwd;
-        for (const d of gitParsed.cdirs) gitCwd = resolvePath(ctx, d, gitCwd.lex);
+        for (const d of gitParsed.cdirs) gitCwd = resolvePath(ctx, d, gitCwd);
         gitCfg = gitConfigReadOnly(ctx, gitParsed.rest, gitCwd);
         if (gitCfg.cred) credential = true;
       }
     }
-    const segApproved = canCache && !isR8Segment(base, a) && approved.some((e) => segmentEquals(segObj, e));
+    const segApproved = canCache && !segCwd.unresolved && !isR8Segment(base, a) && approved.some((e) => segmentEquals(segObj, e));
     if (segApproved) {
       if (base === "cd") cwd = nextCwd;
       continue;
@@ -578,8 +675,12 @@ function analyseShell(ctx, command, workdir) {
     } else if (base === "git") {
       const g = gitParsed;
       const sub = g.sub;
-      if (["push", "remote", "worktree", "switch"].includes(sub)) rules.add("R5");
-      else if (sub === "config") {
+      if (["push", "switch"].includes(sub)) rules.add("R5");
+      else if (sub === "remote") {
+        if (gitRemoteReadOnly(g.rest)) ok = true; else rules.add("R5");
+      } else if (sub === "worktree") {
+        if (gitWorktreeReadOnly(g.rest)) ok = true; else rules.add("R5");
+      } else if (sub === "config") {
         if (gitCfg.readOnly) ok = true; else rules.add("R5");
       } else if (sub === "clean") {
         if (gitCleanDryRun(g.rest)) ok = true; else rules.add("R5");
@@ -587,7 +688,7 @@ function analyseShell(ctx, command, workdir) {
       else if (sub === "checkout" && !g.rest.includes("--")) rules.add("R5");
       else if (["status", "diff", "log", "show", "add"].includes(sub)) ok = !g.rest.some((w) => w === "--output" || w.startsWith("--output="));
       else if (sub === "clone" || sub === "fetch") ok = true;
-      for (const d of g.cdirs) if (!inScope(ctx, resolvePath(ctx, d, cwd.lex))) { ok = false; rules.add("R7"); }
+      for (const d of g.cdirs) if (!inScope(ctx, resolvePath(ctx, d, cwd))) { ok = false; rules.add("R7"); }
     } else if (R6_CMDS.has(base)) {
       rules.add("R6");
     } else if (base === "chmod" || base === "chown" || base === "chgrp") {
@@ -595,6 +696,7 @@ function analyseShell(ctx, command, workdir) {
       else if (base === "chmod" && targets.length > 0) ok = true;
     } else if (SHELLS.has(base)) {
       if (a.some((w) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(w))) rules.add("R8");
+      else if (isShellSyntaxCheck(ctx, base, a, cwd)) ok = true;
     } else if (R8_CMDS.has(base)) {
       rules.add("R8");
     } else if (NET_CMDS.has(base)) {
@@ -621,9 +723,9 @@ function analyseShell(ctx, command, workdir) {
       else if (pa[0] === "-m" && (pa[1] === "pytest" || pa[1] === "unittest")) ok = true;
       else if (pa[0] === "-m" && pa[1] && PY_MOD_RE.test(pa[1])) {
         const top = pa[1].split(".")[0];
-        const cands = [resolvePath(ctx, `${top}.py`, cwd.lex), resolvePath(ctx, path.join(top, "__init__.py"), cwd.lex)];
+        const cands = [resolvePath(ctx, `${top}.py`, cwd), resolvePath(ctx, path.join(top, "__init__.py"), cwd)];
         if (cands.some((r) => inScope(ctx, r) && isFile(r.real))) ok = true;
-      } else if (pa[0] && !isOpt(pa[0]) && inScope(ctx, resolvePath(ctx, pa[0], cwd.lex))) ok = true;
+      } else if (pa[0] && !isOpt(pa[0]) && inScope(ctx, resolvePath(ctx, pa[0], cwd))) ok = true;
     } else if (base === "pytest") {
       ok = true;
     } else if (base === "go") {
@@ -644,7 +746,7 @@ function analyseShell(ctx, command, workdir) {
       if (base === "cp" && targets.some((t) => inScope(ctx, t) && exists(t.real))) rules.add("R10");
       for (const r of redirs) {
         if (r.op.endsWith(">") && !r.op.endsWith(">>")) {
-          const t = resolvePath(ctx, r.target, cwd.lex);
+          const t = resolvePath(ctx, r.target, cwd);
           if (inScope(ctx, t) && exists(t.real)) rules.add("R10");
         }
       }
@@ -689,7 +791,7 @@ function prefixOutside(ctx, a, cwd) {
     let v = null;
     if (a[i] === "--prefix" || a[i] === "--target") v = a[i + 1];
     else if (a[i].startsWith("--prefix=") || a[i].startsWith("--target=")) v = a[i].split("=").slice(1).join("=");
-    if (v != null && !inScope(ctx, resolvePath(ctx, v, cwd.lex))) return true;
+    if (v != null && !inScope(ctx, resolvePath(ctx, v, cwd))) return true;
   }
   return false;
 }
@@ -752,10 +854,11 @@ function classify(ctx, input, call) {
   }
 
   const base = metaRoot(ctx, input, call);
+  const baseR = resolvePath(ctx, base, ctx.worktree);
   const paths = pathResources(action, resources, base);
-  const rs = paths.map((p) => resolvePath(ctx, p, base));
-  if (rs.some((r) => isCredential(ctx, r))) return DENY("H1", credMsg());
-  if ((action === "edit" || action === "write") && rs.some((r) => isProtected(ctx, r))) return DENY("H2", protMsg());
+  const rs = paths.map((p) => resolvePath(ctx, p, baseR));
+  if (rs.some((r) => isCredential(ctx, r, baseR))) return DENY("H1", credMsg());
+  if ((action === "edit" || action === "write") && rs.some((r) => isProtected(ctx, r, baseR))) return DENY("H2", protMsg());
   if (uMatch(ctx, action, null, resources)) return ALLOW("U1");
 
   switch (action) {

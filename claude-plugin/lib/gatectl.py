@@ -35,6 +35,7 @@ PROMPT_MD = PLUGIN / "reviewer" / "prompt.md"
 MODEL = os.environ.get("BASALT_MODEL", "basalt/Qwen4-35B-A3B")
 MUST_ESCALATE = {"R4", "R5", "R6", "R9"}
 ENDED = {"done", "failed", "cancelled"}
+WAITING_USER_RELEASE_CAP = 2
 READY_SEC = 20
 VERIFY_TIMEOUT_SEC = int(os.environ.get("BASALT_VERIFY_TIMEOUT") or 300)
 KEEP_DAYS = 7
@@ -461,32 +462,65 @@ def advance_queue_locked():
     return None
 
 
-def reconcile_queue_locked():
-    """Clean stale lock from a dead runner (terminating any orphaned opencode) and advance queue."""
+def _kill_pid(pid):
+    if not pid or not pid_alive(pid):
+        return
+    try:
+        os.kill(int(pid), signal.SIGTERM)
+    except OSError:
+        return
+    dl = time.time() + 5
+    while time.time() < dl and pid_alive(pid):
+        time.sleep(0.1)
+    if pid_alive(pid):
+        try:
+            os.kill(int(pid), signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def reconcile_dead_runners_locked():
+    """Mark tasks with dead runners as failed (cleaning orphaned opencode and stale lock). Caller holds state_mutex."""
     o = read_json(LOCK / "owner.json")
     if o and not pid_alive(o.get("pid")):
         dead_id = o.get("id")
         if dead_id:
             dm = read_json(tdir(dead_id) / "meta.json")
             if dm and dm.get("status") not in ENDED:
-                opid = dm.get("opencode_pid")
-                if opid and pid_alive(opid):
-                    try:
-                        os.kill(int(opid), signal.SIGTERM)
-                    except OSError:
-                        pass
-                    dl = time.time() + 5
-                    while time.time() < dl and pid_alive(opid):
-                        time.sleep(0.1)
-                    if pid_alive(opid):
-                        try:
-                            os.kill(int(opid), signal.SIGKILL)
-                        except OSError:
-                            pass
-                update_meta(dead_id, status="failed", reason="the runner died", ended=now_iso(), ended_epoch=time.time())
+                _kill_pid(dm.get("opencode_pid"))
+                update_meta(dead_id, status="failed", reason="the runner died", slot_released=False, ended=now_iso(), ended_epoch=time.time())
         shutil.rmtree(LOCK, ignore_errors=True)
     elif LOCK.exists() and o is None:
         shutil.rmtree(LOCK, ignore_errors=True)
+    for dm in all_meta():
+        st = dm.get("status")
+        if st in ENDED or st == "queued":
+            continue
+        rpid = dm.get("runner_pid")
+        if rpid and not pid_alive(rpid):
+            _kill_pid(dm.get("opencode_pid"))
+            update_meta(dm["id"], status="failed", reason="the runner died", slot_released=False, ended=now_iso(), ended_epoch=time.time())
+            cur_o = read_json(LOCK / "owner.json")
+            if cur_o and cur_o.get("id") == dm["id"]:
+                shutil.rmtree(LOCK, ignore_errors=True)
+
+
+def count_released_waiting_user_locked(exclude_tid=None):
+    """Count live tasks in waiting-user that have released their execution slot. Caller holds state_mutex."""
+    n = 0
+    for dm in all_meta():
+        if exclude_tid and dm.get("id") == exclude_tid:
+            continue
+        if dm.get("status") == "waiting-user" and dm.get("slot_released") is True:
+            rpid = dm.get("runner_pid")
+            if rpid and pid_alive(rpid):
+                n += 1
+    return n
+
+
+def reconcile_queue_locked():
+    """Clean stale lock / dead runners and advance queue if the execution slot is free."""
+    reconcile_dead_runners_locked()
     if lock_owner() is None:
         advance_queue_locked()
 
@@ -497,12 +531,15 @@ def reconcile_queue():
 
 
 def finish_and_advance(tid):
-    """Release lock held by tid and start the next queued task atomically."""
+    """Release execution slot lock ONLY if held by tid, then start the next queued task atomically."""
     with state_mutex():
         o = read_json(LOCK / "owner.json")
-        if o is None or o.get("id") == tid:
+        if o is not None and o.get("id") == tid:
             shutil.rmtree(LOCK, ignore_errors=True)
-        reconcile_queue_locked()
+            reconcile_queue_locked()
+        elif o is None and LOCK.exists():
+            shutil.rmtree(LOCK, ignore_errors=True)
+            reconcile_queue_locked()
 
 
 def cmd_reserve(args):
@@ -638,8 +675,10 @@ def cmd_launch(args):
         "in_place": a.in_place, "no_reviewer": a.no_reviewer, "reviewer_model": cfg["reviewer"]["model"],
         "reviewer_timeout": cfg["reviewer"]["timeout_sec"], "model": MODEL,
         "supervisor": a.supervisor, "opencode_pid": None, "runner_pid": None,
-        "started": now_iso(), "started_epoch": time.time(), "timeout": int(a.timeout or 1800),
-        "approval_wait_sec": 0, "status": "queued" if a.queue else "starting", "exit": None, "reason": None,
+        "started": now_iso(), "started_epoch": time.time(), "run_started_epoch": None,
+        "was_queued": False, "timeout": int(a.timeout or 1800),
+        "approval_wait_sec": 0, "user_wait_sec": 0, "slot_released": False,
+        "status": "queued" if a.queue else "starting", "exit": None, "reason": None,
         "batch": a.batch or None, "verify": a.verify or None, "verify_timeout": VERIFY_TIMEOUT_SEC,
         "verify_exit": None, "verify_reason": None,
     }
@@ -657,6 +696,7 @@ def cmd_launch(args):
                 q = read_queue()
                 q.append(tid)
                 write_queue(q)
+                update_meta(tid, was_queued=True)
                 queued_only = True
         else:
             spawn_runner_locked(tid)
@@ -785,14 +825,17 @@ def cmd_runner(args):
     except OSError as e:
         out.close()
         err.close()
-        update_meta(tid, status="failed", reason=f"could not start opencode: {e}", ended=now_iso(), ended_epoch=time.time())
+        update_meta(tid, status="failed", reason=f"could not start opencode: {e}", slot_released=False, ended=now_iso(), ended_epoch=time.time())
         finish_and_advance(tid)
         return
-    update_meta(tid, opencode_pid=p.pid, status="running")
-    start = time.time()
+    run_start = time.time()
+    with state_mutex():
+        update_meta(tid, opencode_pid=p.pid, status="running", run_started_epoch=run_start, slot_released=False)
+    start = run_start
     active = 0.0
     waited = 0.0
-    last = time.time()
+    user_waited = 0.0
+    last = run_start
     ready = False
     final = None
     cfg_timeout = m.get("reviewer_timeout") or 60
@@ -821,14 +864,57 @@ def cmd_runner(args):
                 final = dict(status="cancelled", exit=p.poll(), reason=(td / "cancel").read_text().strip() or "cancelled")
                 break
             open_reqs = open_requests(tid)
+            waiting_user = bool(open_reqs) and all(st == "needs-user" for _, st in open_reqs)
             if open_reqs:
                 waited += dt
+                if waiting_user:
+                    user_waited += dt
             else:
                 active += dt
-            status = "waiting-approval" if open_reqs else "running"
             mm = read_json(td / "meta.json", {})
-            if mm.get("status") != status or int(mm.get("approval_wait_sec", 0)) != int(waited):
-                update_meta(tid, status=status, approval_wait_sec=int(waited))
+            if waiting_user:
+                need_slot_check = (mm.get("status") != "waiting-user") or (not mm.get("slot_released"))
+                if need_slot_check:
+                    with state_mutex():
+                        reconcile_dead_runners_locked()
+                        o = lock_owner()
+                        holds_lock = (o is not None and o.get("id") == tid)
+                        if holds_lock:
+                            if count_released_waiting_user_locked(exclude_tid=tid) < WAITING_USER_RELEASE_CAP:
+                                update_meta(tid, status="waiting-user", slot_released=True,
+                                            approval_wait_sec=int(waited), user_wait_sec=int(user_waited))
+                                shutil.rmtree(LOCK, ignore_errors=True)
+                                advance_queue_locked()
+                            else:
+                                if (mm.get("status") != "waiting-user"
+                                        or mm.get("slot_released") is not False
+                                        or int(mm.get("approval_wait_sec", 0)) != int(waited)
+                                        or int(mm.get("user_wait_sec", 0)) != int(user_waited)):
+                                    update_meta(tid, status="waiting-user", slot_released=False,
+                                                approval_wait_sec=int(waited), user_wait_sec=int(user_waited))
+                        else:
+                            update_meta(tid, status="waiting-user", slot_released=True,
+                                        approval_wait_sec=int(waited), user_wait_sec=int(user_waited))
+                elif (int(mm.get("approval_wait_sec", 0)) != int(waited)
+                      or int(mm.get("user_wait_sec", 0)) != int(user_waited)):
+                    update_meta(tid, status="waiting-user", slot_released=True,
+                                approval_wait_sec=int(waited), user_wait_sec=int(user_waited))
+            else:
+                status = "waiting-approval" if open_reqs else "running"
+                was_waiting_user = (mm.get("status") == "waiting-user") or bool(mm.get("slot_released"))
+                if was_waiting_user or lock_owner() is None:
+                    with state_mutex():
+                        reconcile_dead_runners_locked()
+                        if lock_owner() is None:
+                            LOCK.mkdir(parents=True, exist_ok=True)
+                            write_json(LOCK / "owner.json", {"id": tid, "pid": os.getpid(), "time": now_iso()})
+                        update_meta(tid, status=status, slot_released=False,
+                                    approval_wait_sec=int(waited), user_wait_sec=int(user_waited))
+                elif (mm.get("status") != status
+                      or int(mm.get("approval_wait_sec", 0)) != int(waited)
+                      or int(mm.get("user_wait_sec", 0)) != int(user_waited)):
+                    update_meta(tid, status=status, slot_released=False,
+                                approval_wait_sec=int(waited), user_wait_sec=int(user_waited))
             if active > m["timeout"]:
                 stop(p)
                 final = dict(status="failed", exit=124, reason=f"timed out after {m['timeout']}s of work (approval waits not counted)")
@@ -851,7 +937,9 @@ def cmd_runner(args):
             stop(p)
         out.close()
         err.close()
-        update_meta(tid, approval_wait_sec=int(waited), ended=now_iso(), ended_epoch=time.time(), **(final or {"status": "failed", "reason": "runner stopped"}))
+        update_meta(tid, approval_wait_sec=int(waited), user_wait_sec=int(user_waited), slot_released=False,
+                    ended=now_iso(), ended_epoch=time.time(),
+                    **(final or {"status": "failed", "reason": "runner stopped"}))
         finish_and_advance(tid)
 
 
@@ -1010,8 +1098,22 @@ def describe(tid, seq):
 def summary(tid):
     m = meta(tid)
     lines = [f"=== task {tid}: {m['status']} (opencode exit {m.get('exit')})" + (f": {m.get('reason')}" if m.get("reason") else "")]
-    el = int((m.get("ended_epoch") or time.time()) - (m.get("started_epoch") or time.time()))
-    lines.append(f"=== {el}s in total, {m.get('approval_wait_sec', 0)}s of it waiting for approvals")
+    now_t = time.time()
+    end_t = m.get("ended_epoch") or now_t
+    started_t = m.get("started_epoch") or now_t
+    run_started_t = m.get("run_started_epoch")
+    if run_started_t is not None:
+        queued_sec = max(0, int(run_started_t - started_t))
+        run_sec = max(0, int(end_t - run_started_t))
+    else:
+        run_sec = 0
+        queued_sec = max(0, int(end_t - started_t))
+    show_queued = bool(m.get("was_queued")) or (m.get("was_queued") is None and queued_sec > 0)
+    run_part = f"{run_sec}s running ({queued_sec}s queued)" if show_queued else f"{run_sec}s running"
+    app_wait = int(m.get("approval_wait_sec", 0))
+    user_wait = int(m.get("user_wait_sec", 0))
+    wait_part = f"{app_wait}s waiting for approvals ({user_wait}s waiting for user)" if user_wait > 0 else f"{app_wait}s waiting for approvals"
+    lines.append(f"=== {run_part}, {wait_part}")
     lines.append(f"=== worktree: {m['worktree']}")
     lines.append("=== " + decision_counts(tid))
     if m.get("verify"):
@@ -1063,6 +1165,26 @@ def decision_counts(tid):
         pass
     parts = ", ".join(f"{k} {v}" for k, v in sorted(c.items()))
     return f"{total} requests went to review" + (f" (decided by: {parts})" if parts else "")
+
+
+def batch_summary(tids, metas, batch_id=None):
+    counts = {"done": 0, "failed": 0, "cancelled": 0}
+    verify_failed = 0
+    for _, m in metas:
+        st = m.get("status")
+        if st in counts:
+            counts[st] += 1
+        if st == "done" and m.get("verify") and m.get("verify_exit") != 0:
+            verify_failed += 1
+    label = f"batch {batch_id}" if batch_id else f"{len(tids)} tasks"
+    done_part = f"{counts['done']}/{len(tids)} done"
+    if verify_failed > 0:
+        done_part += f" ({verify_failed} verify failed)"
+    lines = [f"=== {label}: {done_part}, {counts['failed']} failed, {counts['cancelled']} cancelled"]
+    for tid in tids:
+        lines.append("")
+        lines.append(summary(tid))
+    return "\n".join(lines), counts["done"] == len(tids)
 
 
 def cmd_wait(args):
@@ -1150,7 +1272,7 @@ def cmd_wait(args):
                 for tid in dead_runners:
                     dm = read_json(tdir(tid) / "meta.json", {})
                     if dm.get("status") not in ENDED:
-                        update_meta(tid, status="failed", reason="the runner died", ended=now_iso(), ended_epoch=time.time())
+                        update_meta(tid, status="failed", reason="the runner died", slot_released=False, ended=now_iso(), ended_epoch=time.time())
                         finish_and_advance(tid)
                 continue
 
@@ -1181,17 +1303,9 @@ def cmd_wait(args):
                 if len(tids) == 1 and not batch_id:
                     print(summary(tids[0]))
                     sys.exit(0 if metas[0][1].get("status") == "done" else 1)
-                counts = {"done": 0, "failed": 0, "cancelled": 0}
-                for _, m in metas:
-                    st = m.get("status")
-                    if st in counts:
-                        counts[st] += 1
-                label = f"batch {batch_id}" if batch_id else f"{len(tids)} tasks"
-                print(f"=== {label}: {counts['done']}/{len(tids)} done, {counts['failed']} failed, {counts['cancelled']} cancelled")
-                for tid in tids:
-                    print()
-                    print(summary(tid))
-                sys.exit(0 if counts["done"] == len(tids) else 1)
+                text, all_done = batch_summary(tids, metas, batch_id=batch_id)
+                print(text)
+                sys.exit(0 if all_done else 1)
             time.sleep(0.5)
     finally:
         cleanup()
@@ -1334,7 +1448,7 @@ def cancel(tid, reason="cancelled"):
         if m.get("status") == "queued":
             q = [x for x in read_queue() if x != tid]
             write_queue(q)
-            return update_meta(tid, status="cancelled", reason=reason, ended=now_iso(), ended_epoch=time.time())
+            return update_meta(tid, status="cancelled", reason=reason, slot_released=False, ended=now_iso(), ended_epoch=time.time())
     (td / "cancel").write_text(reason + "\n")
     deadline = time.time() + 20
     while time.time() < deadline and m.get("runner_pid") and pid_alive(m["runner_pid"]):
@@ -1346,7 +1460,7 @@ def cancel(tid, reason="cancelled"):
                 os.kill(m["opencode_pid"], signal.SIGTERM)
             except OSError:
                 pass
-        m = update_meta(tid, status="cancelled", reason=reason, ended=now_iso(), ended_epoch=time.time())
+        m = update_meta(tid, status="cancelled", reason=reason, slot_released=False, ended=now_iso(), ended_epoch=time.time())
         finish_and_advance(tid)
     else:
         reconcile_queue()
@@ -1457,7 +1571,10 @@ def cmd_status(_args):
             by[st] = by.get(st, 0) + 1
         sup = "online" if spec_alive(m.get("supervisor", "")) else "offline"
         batch_part = f", batch {m['batch']}" if m.get("batch") else ""
-        print(f"  {m['id']}: {m['status']}{batch_part}, supervisor {sup}, waiter {'yes' if waiter_alive(m['id']) else 'no'}"
+        st_str = m["status"]
+        if st_str == "waiting-user":
+            st_str = "waiting-user (slot released)" if m.get("slot_released") else "waiting-user (holding slot)"
+        print(f"  {m['id']}: {st_str}{batch_part}, supervisor {sup}, waiter {'yes' if waiter_alive(m['id']) else 'no'}"
               + (", open requests: " + ", ".join(f"{k} {v}" for k, v in by.items()) if by else ""))
     if not shown:
         print("  no running tasks")
@@ -1486,6 +1603,7 @@ def cmd_stop_hook(_args):
         return
     sup = find_supervisor()
     problems = []
+    unwatched_by_batch = {}
     for m in all_meta():
         if m.get("status") in ENDED or not mine(m, sup):
             continue
@@ -1495,9 +1613,20 @@ def cmd_stop_hook(_args):
             problems.append(f"task {tid} has request(s) {', '.join(map(str, nc))} waiting for your decision: decide with "
                             f"'basalt-dispatch approve|deny {tid} SEQ ...', or mark with 'basalt-dispatch ask {tid} SEQ --note ...' and then ask the user.")
         if not waiter_alive(tid):
-            st_label = "queued" if m.get("status") == "queued" else "still running"
-            wcmd = f"basalt-dispatch wait --batch {m['batch']}" if m.get("batch") else f"basalt-dispatch wait {tid}"
-            problems.append(f"task {tid} is {st_label} but nothing is waiting on it: run '{wcmd}' with run_in_background before ending your turn.")
+            b = m.get("batch")
+            if b:
+                unwatched_by_batch.setdefault(b, []).append(tid)
+            else:
+                st = m.get("status")
+                st_label = "queued" if st == "queued" else "waiting for the user" if st == "waiting-user" else "still running"
+                problems.append(f"task {tid} is {st_label} but nothing is waiting on it: run 'basalt-dispatch wait {tid}' with run_in_background before ending your turn.")
+    for b, btids in unwatched_by_batch.items():
+        if len(btids) == 1:
+            problems.append(f"batch {b} (task {btids[0]}) is active but nothing is waiting on it: "
+                            f"run 'basalt-dispatch wait --batch {b}' with run_in_background before ending your turn.")
+        else:
+            problems.append(f"batch {b} has {len(btids)} active tasks ({', '.join(btids)}) but nothing is waiting on them: "
+                            f"run 'basalt-dispatch wait --batch {b}' with run_in_background before ending your turn.")
     if problems:
         print(json.dumps({"decision": "block", "reason": "basalt: " + " ".join(problems)}))
 

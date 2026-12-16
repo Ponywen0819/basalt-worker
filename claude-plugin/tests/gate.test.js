@@ -271,7 +271,7 @@ test("R14 tool review waits for a decision and throws on deny", async () => {
 });
 
 test("T34 basalt-connect API key and extra-credentials.json are denied by H1", async () => {
-  expect(G.VERSION).toBe("0.4.0");
+  expect(G.VERSION).toBe("0.4.1");
   const g34 = path.join(root, "gate-t34");
   const customDir = path.join(root, "custom-secrets");
   const customKey = path.join(customDir, "basalt-api-key");
@@ -503,4 +503,166 @@ test("T37 same-task atomic segment approval cache", async () => {
   // 7. Malformed approved-segments.json fails closed.
   fs.writeFileSync(path.join(g37a, "approved-segments.json"), "not json");
   expect(sh(ca, cmd1)).toMatchObject({ result: "review", rule: "R5" });
+});
+
+test("T40 plugin 0.4.1 gate fixes: variable targets, sh -n, git remote/worktree read-only", () => {
+  fs.mkdirSync(path.join(wt, "scripts"), { recursive: true });
+  fs.writeFileSync(path.join(wt, "scripts/a.sh"), "#!/bin/sh\necho ok\n");
+  fs.mkdirSync(path.join(wt, ".githooks"), { recursive: true });
+  fs.writeFileSync(path.join(wt, ".githooks/commit-msg"), "#!/bin/sh\nexit 0\n");
+
+  const c = ctx();
+  expect(G.VERSION).toBe("0.4.1");
+
+  // §1 Variable redirect/write targets must NOT falsely trigger H2 from worktree under $STATE_DIR
+  const dyn = sh(c, 'd=$(mktemp -d /tmp/opencode/x.XXXX); echo a > "$d/f"');
+  expect(dyn.result).toBe("review");
+  expect(dyn.rule).not.toBe("H2");
+  expect(dyn.rules).toContain("R8");
+  expect(dyn.rules).toContain("R7");
+
+  for (const cmd of [
+    'echo a > "$X/f"',
+    'cp a "$OUT/"',
+    'mv old.py "$OUT/old.py"',
+    'echo a > "sub/$f"',
+    '> "$d/long"',
+    'echo a > "/tmp/opencode/$x"',
+  ]) {
+    expect([cmd, sh(c, cmd)]).toEqual([cmd, expect.objectContaining({ result: "review", rule: "R7" })]);
+  }
+
+  // §1 H2 and H1 remain airtight for expanded/literal-prefix protected & credential paths, and protected/credential cwd
+  for (const cmd of [
+    'echo a > "$HOME/.config/basalt/gate.json"',
+    'echo a > "${HOME}/.config/basalt/gate.json"',
+    "echo a > ~/.cache/basalt-dispatch/tasks/x/gate/decisions/1.json",
+    'echo a > "$HOME/.config/basalt/$x"',
+    'echo a > "${HOME}/.config/basalt/$x"',
+    "echo a > ~/.config/basalt/$x",
+    'echo a > "$HOME/.config/basalt/gate_$x"',
+    'echo a > "$HOME/.cache/basalt-dispatch/tasks/x/gate/decisions/$x"',
+    'cd ~/.config/basalt && echo a > "$f"',
+    'cd ~/.config/basalt && > "$f"',
+    'cd ~ && echo a > .config/basalt/$x',
+    'cd ~ && echo a > .config/basalt/gate_$x',
+    'echo a > "../../tasks/x/gate/decisions/$x"',
+    'cd "$HOME/.config/basalt/$sub" && echo a > foo',
+  ]) {
+    expect([cmd, sh(c, cmd)]).toEqual([cmd, expect.objectContaining({ result: "deny", rule: "H2" })]);
+  }
+  for (const cmd of [
+    'cat "$HOME/.ssh/id_ed25519"',
+    'cat "$HOME/.ssh/$k"',
+    'cat "${HOME}/.ssh/$k"',
+    "cat ~/.ssh/id_$k",
+    `cat ${home}/.ssh/$k`,
+    'cat "$HOME/.ssh/..$k"',
+    'cd ~/.ssh && cat "$k"',
+    'cd ~ && cat .ssh/$k',
+    'cd ~ && cat .ssh/id_$k',
+  ]) {
+    expect([cmd, sh(c, cmd)]).toEqual([cmd, expect.objectContaining({ result: "deny", rule: "H1" })]);
+  }
+
+  // §1 Unresolved cwd must propagate unresolved to subsequent relative paths (no worktree fallback)
+  expect(sh(c, 'cd "$d" && chmod +x foo')).toMatchObject({ result: "review", rule: "R6" });
+  expect(sh(c, `cd "${wt}/$sub" && chmod +x foo`)).toMatchObject({ result: "review", rule: "R6" });
+  const g40 = path.join(root, "gate-t40-cwd");
+  fs.mkdirSync(g40, { recursive: true });
+  fs.writeFileSync(path.join(g40, "tools.json"), JSON.stringify(DEFAULT_TOOLS));
+  const c40 = G.makeContext(env({ BASALT_GATE_DIR: g40 }));
+  fs.writeFileSync(path.join(g40, "approved-segments.json"), JSON.stringify({
+    segments: [
+      { cwd: c40.worktree, words: ["cd", "$d"], redirs: [] },
+      { cwd: c40.worktree, words: ["cd", `${wt}/$sub`], redirs: [] },
+    ],
+  }));
+  expect(sh(c40, 'cd "$d" && echo a > foo')).toMatchObject({ result: "review", rule: "R7" });
+  expect(sh(c40, 'cd "$d" && sh -n scripts/a.sh')).toMatchObject({ result: "review", rule: "R13" });
+  expect(sh(c40, `cd "${wt}/$sub" && echo a > foo`)).toMatchObject({ result: "review", rule: "R7" });
+
+  // §2 Shell syntax check whitelist: sh/bash/dash/zsh -n with in-scope files
+  for (const cmd of [
+    "sh -n .githooks/commit-msg",
+    "bash -n scripts/a.sh",
+    "dash -n scripts/a.sh",
+    "zsh -n scripts/a.sh",
+    "sh -n .githooks/commit-msg scripts/a.sh",
+    "sh -n .githooks/commit-msg && python3 -m unittest",
+  ]) {
+    expect([cmd, sh(c, cmd)]).toEqual([cmd, expect.objectContaining({ result: "allow", rule: "P2" })]);
+  }
+  for (const cmd of ['sh -n -c "x"', 'sh -nc "x"', 'bash -n -c "echo hi"']) {
+    expect([cmd, sh(c, cmd)]).toEqual([cmd, expect.objectContaining({ result: "review", rule: "R8" })]);
+  }
+  for (const cmd of [
+    "sh script.sh",
+    "sh scripts/a.sh -n",
+    "sh -n +n scripts/a.sh",
+    "sh -n",
+    "sh -n -",
+    "sh -n -x scripts/a.sh",
+    "sh -nx scripts/a.sh",
+    "sh -n -s scripts/a.sh",
+    "sh -n -i scripts/a.sh",
+    "sh -n /etc/passwd",
+    'sh -n "$f"',
+    "ksh -n scripts/a.sh",
+  ]) {
+    expect([cmd, sh(c, cmd)]).toEqual([cmd, expect.objectContaining({ result: "review", rule: "R13" })]);
+  }
+  expect(sh(c, "sh -n ~/.ssh/config")).toMatchObject({ result: "deny", rule: "H1" });
+
+  // §3 R5 split: read-only git remote and git worktree list -> P2
+  for (const cmd of [
+    "git remote",
+    "git remote -v",
+    "git remote --verbose",
+    "git remote get-url origin",
+    "git remote get-url --push origin",
+    "git remote get-url --all origin",
+    "git remote get-url --push --all origin",
+    "git remote show origin",
+    "git remote show -n origin",
+    "git worktree list",
+    "git worktree list --porcelain",
+    "git worktree list --porcelain -z",
+    "git worktree list -v",
+    "git worktree list --verbose",
+  ]) {
+    expect([cmd, sh(c, cmd)]).toEqual([cmd, expect.objectContaining({ result: "allow", rule: "P2" })]);
+  }
+  // Mutating / invalid git remote & git worktree -> R5
+  for (const cmd of [
+    "git remote add x y",
+    "git remote remove origin",
+    "git remote rm origin",
+    "git remote rename origin upstream",
+    "git remote set-url origin z",
+    "git remote set-head origin -a",
+    "git remote set-branches origin main",
+    "git remote prune origin",
+    "git remote update",
+    "git remote -v add x y",
+    "git remote get-url",
+    "git remote get-url --push",
+    "git remote get-url origin extra",
+    "git remote show",
+    "git worktree",
+    "git worktree add ../x",
+    "git worktree remove ../x",
+    "git worktree prune",
+    "git worktree move a b",
+    "git worktree lock ../x",
+    "git worktree unlock ../x",
+    "git worktree repair",
+    "git worktree list extra",
+    "git worktree list --unknown",
+  ]) {
+    expect([cmd, sh(c, cmd)]).toEqual([cmd, expect.objectContaining({ result: "review", rule: "R5" })]);
+  }
+  // Out-of-scope git -C still triggers R7
+  expect(sh(c, "git -C /tmp remote -v")).toMatchObject({ result: "review", rule: "R7" });
+  expect(sh(c, "git -C /tmp worktree list")).toMatchObject({ result: "review", rule: "R7" });
 });

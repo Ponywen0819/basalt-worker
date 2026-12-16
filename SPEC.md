@@ -71,7 +71,7 @@ flowchart TB
 |---|---|
 | 對外只用 Cloudflare Tunnel + Access | 不開 port、不暴露家用 IP，登入交給 Google |
 | 保留 basalt API key | Access 設定出錯時的最後防線 |
-| 伺服器一次一個請求、一次執行一個任務（`concurrency = 1`），派工端支援本地 FIFO 排隊批次派工 | 這台機器的 RAM 有限；本機單線依序消化佇列可在不增加伺服器壓力下減少主對話往返輪次 |
+| 伺服器一次一個請求，派工端採單一執行位置（slot，`concurrency = 1`）搭配本地 FIFO 排隊，等使用者決定時釋放位置（上限 2） | 這台機器的 RAM 有限；讓正在呼叫伺服器的任務佔用唯一位置，專等使用者回答的任務釋放位置讓排隊任務繼續跑，兼顧伺服器負載與利用率 |
 | 派工在獨立 worktree 進行，審查後才套回，不自動 commit | 不動使用者的 checkout；每個改動都先經 Claude 檢查 |
 | 派工非同步：背景 `wait` 叫醒 Claude | Claude 不用輪詢；桌面 app 載入不了 channel 推送 |
 | 審核分層：固定規則 → 小模型 → Claude → 使用者，送審不逾時 | 例行判斷便宜又快，少數難題才打擾 Claude 與使用者 |

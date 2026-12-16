@@ -34,7 +34,7 @@ sequenceDiagram
 
 | 指令 | 作用 | 結束碼 |
 |---|---|---|
-| `start [--title T] [--timeout SEC] [--from-head] [--in-place] [--no-reviewer] [--verify CMD] [--queue] [--batch ID] [PROMPT…]` | 啟動或排入任務（§3.1）；prompt 取自參數或 stdin。印出任務 ID 與 worktree（排隊時另印 `status: queued` 與 `batch`） | 0 已啟動或已排入佇列；1 前提不符或失敗；5 未帶 `--queue` 且已有任務在跑 |
+| `start [--title T] [--timeout SEC] [--from-head] [--in-place] [--no-reviewer] [--verify CMD] [--queue] [--batch ID] [PROMPT…]` | 啟動或排入任務（§3.1）；prompt 取自參數或 stdin。印出任務 ID 與 worktree（排隊時另印 `status: queued` 與 `batch`） | 0 已啟動或已排入佇列；1 前提不符或失敗；5 未帶 `--queue` 且執行位置已被佔用 |
 | `wait TASK [TASK…]` / `wait --batch BATCH_ID` | 等到目標任務全部結束，或任一任務出現 `needs-claude` 的請求，沒有時間上限；有請求時標明 TASK 並依 SEQ 印出每一個 | 0 全部完成；1 任一失敗、逾時、取消或找不到任務；3 有 `needs-claude` 的請求 |
 | `check TASK\|WORKTREE -- CMD [ARGS…]` | 在任務 worktree 內執行驗收指令（拒絕主 checkout） | 同 CMD 的結束碼；1 任務不存在或目標為主 checkout |
 | `pending TASK` | 列出未決的送審請求與狀態 | 0 |
@@ -70,29 +70,30 @@ sequenceDiagram
 
 - 前提，任一項不符就不啟動：opencode 主版本是 2；找得到監督者；閘門設定檔格式正確；沒有 `--no-reviewer` 時，`claude` CLI 已登入。
 - 先執行 `basalt-connect ensure`，失敗就不啟動。
-- 伺服器端一次只執行一個任務（`concurrency = 1`）：預設未帶 `--queue` 時，已有任務在跑直接回傳 5；帶 `--queue`（可搭配 `--batch ID`）時，若目前無任務佔鎖且佇列為空則立即啟動，否則先依派工當下的主 checkout 建立獨立 worktree 與任務目錄，將狀態標為 `queued` 並以互斥鎖安全附加至 `$STATE_DIR/queue.json` 後回傳 0。
+- 一個執行位置（slot，`concurrency = 1`）：鎖代表目前正在呼叫伺服器的執行位置。預設未帶 `--queue` 時，執行位置已被佔用直接回傳 5；帶 `--queue`（可搭配 `--batch ID`）時，若目前執行位置空閒且佇列為空則立即啟動，否則先依派工當下的主 checkout 建立獨立 worktree 與任務目錄，將狀態標為 `queued` 並以互斥鎖安全附加至 `$STATE_DIR/queue.json` 後回傳 0。
 - worktree 預設從主 checkout 目前的內容開始，包含未 commit 的改動與未追蹤的檔案，不含 `.gitignore` 排除的檔案；不動主 checkout 的 index 與 stash。`--from-head` 從 `HEAD` 開始。`--in-place` 不建 worktree，直接在目前目錄工作。
 - opencode 25 秒內沒載入閘門，就結束它並回傳失敗。
 
 ### 3.2 執行中
 
 - opencode 在 worktree 裡以 `opencode run` 執行，用任務專屬的設定目錄：沿用使用者的 opencode 設定（含 basalt provider），但不帶使用者自己的 opencode plugin，另外載入閘門。
-- 任務狀態：`queued` → `starting` → `running` ⇄ `waiting-approval` → `done`、`failed` 或 `cancelled`。有未決的送審請求時為 `waiting-approval`。
-- 逾時（`--timeout`）只計沒有送審請求在等的時間，超過就結束 opencode，任務 `failed`。等待審核的時間不計入。
+- 任務狀態：`queued` → `starting` → `running` ⇄ `waiting-approval`／`waiting-user` → `done`、`failed` 或 `cancelled`。有 `reviewing` 或 `needs-claude` 未決請求時為 `waiting-approval`；所有未決請求皆為 `needs-user`（已由 `ask` 標記、專等使用者回答）時為 `waiting-user`。
+- 逾時（`--timeout`）只計沒有送審請求在等的時間，超過就結束 opencode，任務 `failed`。等待審核與等待使用者的時間皆不計入。
 - runner 依序處理送審請求，同一時間只處理一個（[gate.md §3.2](gate.md#32-送審與決定)）。
 - 獨立驗收（`--verify CMD`）：opencode 正常結束（exit 0，`status` 為 `done`）後，runner 自動於 worktree 內以獨立子進程執行 `--verify` 指令（套用同樣的 `child_env`，加上逾時上限），將輸出寫入 `verify.log`，把結束碼與異常原因記進 `meta.json`，並在 `summary()` 明確標示 `verify: PASSED (exit 0)` 或 `verify: FAILED (exit N)` 與輸出尾段。不做自動重試；驗收失敗時任務仍保持 `done` 並保留 worktree 供審查或修正。
-- 嚴格單線排隊（FIFO）：佇列採先進先出，只有在前一個任務完全結束（含 `--verify`）並釋放鎖之後，runner 才接著啟動下一個未被取消的 `queued` 任務。任務處於 `waiting-approval` 時絕不提前啟動下一題，確保任何時刻最多只有 1 個 opencode 實例呼叫伺服器。若持鎖的 runner 意外終止，`wait` 與 `cancel` 會偵測並接續推進佇列，避免死鎖。
+- 一個執行位置（slot，FIFO 佇列）：執行位置鎖定義為「正在呼叫伺服器的任務」，佇列依先進先出推進。任務處於 `waiting-approval`（含 `reviewing` 與 `needs-claude`）時繼續佔用執行位置；任務進入 `waiting-user`（僅剩 `needs-user` 請求、不呼叫伺服器）時釋放執行位置，立即啟動下一個未被取消的 `queued` 任務。為免同時存在的 opencode 行程失控，已釋放執行位置的 `waiting-user` 任務上限為 **2** 個；達上限時不再釋放位置（待已釋放數低於 2 時自動釋放並推進佇列）。`status` 依是否釋放位置分別顯示為 `waiting-user (slot released)` 與 `waiting-user (holding slot)`。使用者決定後任務直接恢復執行、不重新排隊（若執行位置空閒則重新取鎖；若由其他任務佔鎖則不搶鎖，由 basalt 端自然依序處理請求，且結束時不釋放其他任務的鎖）。持鎖任務完全結束（含 `--verify`）後釋放執行位置並啟動下一個 `queued` 任務；若持鎖或已釋放位置的 runner 意外終止，`wait`、`cancel` 與排程檢查會偵測並回收狀態、推進佇列，避免死鎖或永久佔用上限。
 
 ### 3.3 叫醒 Claude
 
-- Claude 用 Claude Code 的背景執行掛 `wait`。`wait` 只在出現 `needs-claude` 的請求或任務結束時結束；審核者處理掉的例行請求不會叫醒 Claude。
-- 批次等待（`wait --batch BATCH_ID` 或 `wait TASK1 TASK2 …`）：會替所有尚未結束的目標任務登記 `gate/waiter`（結束時清理）。期間只要任一任務出現 `needs-claude` 請求，立刻以結束碼 3 回傳並標明對應的 `TASK` 與每個 `SEQ`；若批次中單一任務失敗或逾時，仍繼續跑完佇列裡其餘任務，待全部任務進入結束狀態後一次彙整每題狀態、`verify` 結果、審核次數、`diff --stat` 與精簡回答；全部為 `done` 回傳 0，否則回傳 1。
+- Claude 用 Claude Code 的背景執行掛 `wait`。`wait` 只在出現 `needs-claude` 的請求或任務結束時結束；審核者處理掉的例行請求不會叫醒 Claude。任務因 `waiting-user` 釋放執行位置不改變叫醒條件。
+- 批次等待（`wait --batch BATCH_ID` 或 `wait TASK1 TASK2 …`）：會替所有尚未結束的目標任務登記 `gate/waiter`（結束時清理）。期間只要任一任務出現 `needs-claude` 請求，立刻以結束碼 3 回傳並標明對應的 `TASK` 與每個 `SEQ`；若批次中單一任務失敗或逾時，仍繼續跑完佇列裡其餘任務，待全部任務進入結束狀態後一次彙整每題狀態、耗時統計、`verify` 結果、審核次數、`diff --stat` 與精簡回答。若有 `done` 任務的 `--verify` 失敗，批次摘要標題會顯示 `(K verify failed)`（例如 `batch b7: 3/3 done (1 verify failed), 0 failed, 0 cancelled`）；全部為 `done` 時結束碼仍回傳 0（避免與任務失敗混淆；驗收結果只看摘要），否則回傳 1。
 - `wait` 結束後，Claude Code 在 Claude 當下的工具呼叫結束時叫醒它。
 - `wait` 發現執行中任務的 runner 已不在時，把該任務標成 `failed` 並推進佇列，依整體結果回傳。
 - 監督者取自環境變數 `CLAUDE_PID`，沒有時往上找名為 `claude` 的父程序。監督者離線時，閘門自動拒絕送審請求。
 
 ### 3.4 收尾
 
+- 摘要內容（`summary()`）：任務摘要列出耗時、`verify` 結果（有設 `--verify` 時）、審核次數、`diff --stat` 與精簡回答。耗時將排隊時間（派工排隊到實際啟動 opencode）、執行時間（啟動 opencode 到結束，不含排隊時間）、等待審核時間與等待使用者時間分開呈現。批次摘要標題彙整各狀態數量，並於有 `done` 任務驗收失敗時加上 `(K verify failed)`（結束碼仍為 0，驗收結果只看摘要）。
 - `apply`：把 worktree 相對起點的所有改動（含新檔、刪除、執行權限）套到主 checkout 的工作目錄，不動 index、不 commit。主 checkout 在派工後也改過同一個檔時嘗試合併；只要有一個檔無法乾淨合併，就什麼都不改，保留 worktree，回傳 1。成功後刪除 worktree。
 - `discard`：刪除 worktree 與它的改動。
 - `diff`、`check`、`apply`、`discard` 可用任務 ID 或 worktree 路徑，從任何目錄都能執行；主 checkout 本身一律拒絕。
@@ -116,7 +117,7 @@ status skill（`/basalt:status`，只能使用者叫用）執行 `basalt-dispatc
 ### 3.6 hooks
 
 - **SessionStart**（啟動、恢復、清除 session 時）：執行 `basalt-connect ensure`。成功就告訴 Claude 可以派工，並列出還沒結束的任務（含 `queued` 排隊中與正在等使用者回答的請求），以及已結束但還沒 `apply`／`discard` 的任務。需要登入時請使用者執行 `basalt-connect login`；找不到 `basalt-connect`、opencode 或其他錯誤時，告訴 Claude 這次不能派工。永遠不擋 session。
-- **Stop**（Claude 要結束回合時）：這個 session 派出的、還沒結束的任務（含 `queued` 排隊中）中，只要有 `needs-claude` 的請求，或沒有人在 `wait`，就擋下並說明該做什麼。同一輪已擋過一次（`stop_hook_active`）就不再擋。
+- **Stop**（Claude 要結束回合時）：這個 session 派出的、還沒結束的任務（含 `queued` 排隊中與 `waiting-user`）中，只要有 `needs-claude` 的請求，或沒有人在 `wait`，就擋下並說明該做什麼。沒有人在 `wait` 的任務若屬於同一個 `batch`，會依批次合併成一句提醒並列出所有任務 ID（只提示一次 `wait --batch`）；未屬批次的任務仍逐一列出。同一輪已擋過一次（`stop_hook_active`）就不再擋。
 
 ## 4. 安全考量
 
@@ -142,8 +143,9 @@ status skill（`/basalt:status`，只能使用者叫用）執行 `basalt-dispatc
 | T16 | 有任務在跑、沒掛 `wait` 就要結束回合 | Stop hook 擋下一次 |
 | T27 | `ask` 後背景掛 `wait` 並結束回合，期間又出現一個升級請求；新 session 開啟時有留下的任務 | Stop hook 不擋；新請求讓 `wait` 回傳 3；`approve --by user` 生效；SessionStart 列出留下的任務 |
 | T28 | `wait` 回傳 3 後沒決定也沒 `ask` 就要結束回合；session 關掉後才出現送審請求 | Stop hook 擋下；session 關掉後的請求以 `supervisor-offline` 拒絕，opencode 繼續 |
-| T38 | `start --verify "python3 -m unittest …"` 通過與失敗兩種情境；`basalt-dispatch check TASK -- …` 與對主 checkout 執行 `check` | `summary()` 正確顯示獨立驗收結果（`verify: PASSED`／`FAILED` 與輸出尾段）；`check` 在 worktree 內執行並回傳對應結束碼，對主 checkout 拒絕 |
-| T39 | 連續 `start --queue --batch b1` 派入 3 個獨立任務；第 2 題失敗；其中 1 題觸發 `needs-claude`；對 `queued` 任務執行 `cancel`；以 `wait --batch` 等待時觸發 Stop hook | 任意時刻最多 1 個 opencode 執行（`concurrency = 1`）；第 2 題失敗後第 3 題仍完成且 `wait --batch` 一次回報 3 題摘要；`needs-claude` 以結束碼 3 叫醒並指出 TASK 與 SEQ；`cancel` 可直接取消 `queued` 任務；`wait --batch` 期間 Stop hook 不擋 |
+| T38 | `start --verify "python3 -m unittest …"` 通過與失敗兩種情境；批次中全部 `done` 但其中 1 題 `--verify` 失敗；`basalt-dispatch check TASK -- …` 與對主 checkout 執行 `check` | `summary()` 正確顯示獨立驗收結果（`verify: PASSED`／`FAILED` 與輸出尾段）；批次標題含 `1 verify failed` 且 `wait --batch` 結束碼仍為 0；`check` 在 worktree 內執行並回傳對應結束碼，對主 checkout 拒絕 |
+| T39 | 連續 `start --queue --batch b1` 派入 3 個獨立任務；第 2 題失敗；其中 1 題觸發 `needs-claude`；對 `queued` 任務執行 `cancel`；以 `wait --batch` 等待時及無人等待 3 題批次時觸發 Stop hook | 任意時刻最多 1 個未等使用者的 opencode；排隊任務的摘要分開顯示排隊與執行秒數（第 2 題的執行秒數不含第 1 題）；第 2 題失敗後第 3 題仍完成且 `wait --batch` 一次回報 3 題摘要；`needs-claude` 以結束碼 3 叫醒並指出 TASK 與 SEQ；`cancel` 可直接取消 `queued` 任務；`wait --batch` 期間 Stop hook 不擋，無人等待時同批次 3 題合併成一句提醒（只含一次 `wait --batch`） |
+| T41 | 佇列派入 A、B：A 觸發 `needs-claude` 後再以 `ask` 標為 `needs-user`，之後 `approve --by user`；另佇列派入 A–D，使 A、B、C 依序進入 `needs-user` | A 處於 `needs-claude` 時 B 不啟動；A 轉為 `needs-user` 後狀態顯示 `waiting-user (slot released)` 且 B 立即啟動，核准後 A 恢復並完成、`wait --batch` 回報兩題並另列等待使用者時間；等使用者達上限 2 時第 3 題保持 `waiting-user (holding slot)`、D 留在佇列，待前兩題其一恢復或結束後第 3 題自動釋放位置並啟動 D |
 
 另外：取消、逾時、主 checkout 有未 commit 的改動、`--from-head`、`--in-place`、同一行衝突時 `apply` 不改任何檔、不同行自動合併、非 git 目錄、在 repo 外以任務 ID `apply`／`discard`、SessionStart 列出留下的任務。
 
@@ -151,8 +153,8 @@ status skill（`/basalt:status`，只能使用者叫用）執行 `basalt-dispatc
 
 | 項目 | 說明 |
 |---|---|
-| 伺服器端一次執行一個任務，支援本地排隊批次派工 | 配合 basalt 一次只處理一個請求（`concurrency = 1`），多題批次委派由本地 FIFO 佇列單線依序執行 |
-| 使用者不在 | 升級後沒人回答，任務一直停著並佔著鎖；`status` 與 SessionStart 會列出，需要時 `cancel` |
+| 一個執行位置（slot），支援本地排隊與等使用者釋放 | 配合 basalt 一次只處理一個請求（`concurrency = 1`），同時最多 1 個未等使用者的任務佔用執行位置；專等使用者的 `waiting-user` 任務最多可由 2 個釋放位置讓佇列繼續推進，恢復時可能短暫與當前任務共由伺服器端依序處理 |
+| 使用者不在 | `ask` 後沒人回答，任務進入 `waiting-user` 並釋放執行位置（最多 2 個，達上限後仍佔鎖）；未 `ask` 的 `needs-claude` 則一直佔鎖。`status` 與 SessionStart 會列出，需要時 `cancel` |
 | 通知延遲 | Claude 在跑很長的前景指令時，通知要等它結束 |
 | 平台 | `basalt-dispatch` 是 bash，原生 Windows 不能用；監督者在線的判斷在 Linux 比對 PID 與啟動時間，其他平台只檢查 PID |
 

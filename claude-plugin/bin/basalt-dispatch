@@ -7,8 +7,8 @@
 #       Start a task in the background and print its task ID. PROMPT from the
 #       arguments, or from stdin when none are given. The worktree starts from
 #       the checkout as it is now (uncommitted and untracked files included);
-#       --from-head starts from HEAD. Exit 5 when another task is running
-#       unless --queue is given (queues in FIFO order for strict concurrency=1).
+#       --from-head starts from HEAD. Exit 5 when another task holds the
+#       execution slot unless --queue is given (queues in FIFO order).
 #   basalt-dispatch wait TASK [TASK...]       block until a request needs Claude (exit 3) or all tasks end (0 all done, 1 otherwise)
 #   basalt-dispatch wait --batch BATCH_ID     wait for all tasks in a batch
 #   basalt-dispatch pending TASK     open requests and their state
@@ -29,7 +29,8 @@
 # BASALT_DISPATCH_TIMEOUT (seconds, default 1800), BASALT_CLAUDE_BIN (reviewer),
 # BASALT_STATE_DIR (default ~/.cache/basalt-dispatch).
 #
-# Server concurrency is 1: --queue enqueues tasks locally in FIFO order.
+# Server concurrency is 1 (one execution slot): --queue enqueues tasks locally
+# in FIFO order; tasks waiting solely for the user release the slot (up to 2).
 
 set -uo pipefail
 

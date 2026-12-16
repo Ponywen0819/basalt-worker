@@ -64,7 +64,7 @@
 
 **實作修改**
 
-- `gate.js` 的 git 分支：`remote`（不帶參數、只帶 `-v`／`--verbose`）、`remote get-url NAME`、`remote show NAME` 以外不放行；`worktree list` 放行。`remote add`／`remove`／`rename`／`set-url`、`worktree add`／`remove`／`prune` 維持 R5。
+- `gate.js` 的 git 分支放行：`remote`（不帶參數，或只帶 `-v`／`--verbose`）、`remote get-url NAME`、`remote show NAME`、`worktree list`。`remote add`／`remove`／`rename`／`set-url`、`worktree add`／`remove`／`prune` 維持 R5。
 
 **測試**
 

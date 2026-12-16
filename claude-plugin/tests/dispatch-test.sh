@@ -12,7 +12,13 @@ ROOT=$(mktemp -d "${TMPDIR:-/tmp}/dispatch-test.XXXX")
 pass=0; fail=0; failed=()
 
 export OPENCODE_BIN="$F/opencode" BASALT_CLAUDE_BIN="$F/claude" PATH="$F:$PATH"
-export BASALT_PASS_ENV=FAKE_SCENARIO,FAKE_NO_PLUGIN
+if [[ -z "${FAKE_REAL_OPENCODE:-}" ]]; then
+  if [[ -x "$HOME/.opencode/bin/opencode" ]]; then export FAKE_REAL_OPENCODE="$HOME/.opencode/bin/opencode"
+  elif command -v bun >/dev/null 2>&1; then export FAKE_REAL_OPENCODE=$(command -v bun)
+  elif [[ -x "$HOME/.bun/bin/bun" ]]; then export FAKE_REAL_OPENCODE="$HOME/.bun/bin/bun"
+  fi
+fi
+export BASALT_PASS_ENV=FAKE_SCENARIO,FAKE_NO_PLUGIN,FAKE_REAL_OPENCODE
 export CLAUDE_PID=$$        # this shell is the "supervisor"
 unset FAKE_REVIEW FAKE_LOGGED_IN
 
@@ -241,14 +247,14 @@ t_edges() {
   check "--in-place: old.py kept" test -f old.py
 
   fresh merge
-  echo '[{"tool": "shell", "command": "sed -i s/line1/TASK1/ a.txt"}]' | scenario
+  echo '[{"tool": "shell", "command": "sed s/line1/TASK1/ a.txt > a.txt.tmp && mv a.txt.tmp a.txt"}]' | scenario
   start "same line"; id=$(task_id); waitt "$id"
-  sed -i s/line1/MAIN1/ a.txt
+  sed s/line1/MAIN1/ a.txt > a.txt.tmp && mv a.txt.tmp a.txt
   "$D" apply "$id" > "$T/apply.out" 2>&1; rc=$?
   check "same-line edit: apply refuses ($rc)" test "$rc" = 1
   check "same-line edit: checkout unchanged" grep -q MAIN1 a.txt
   "$D" discard "$id" > /dev/null
-  echo '[{"tool": "shell", "command": "sed -i s/line3/TASK3/ a.txt"}]' | scenario
+  echo '[{"tool": "shell", "command": "sed s/line3/TASK3/ a.txt > a.txt.tmp && mv a.txt.tmp a.txt"}]' | scenario
   start "other line"; id=$(task_id); waitt "$id"
   "$D" apply "$id" > "$T/apply2.out" 2>&1
   check "different lines: merged" bash -c "grep -q MAIN1 a.txt && grep -q TASK3 a.txt"
@@ -275,7 +281,146 @@ t_from_elsewhere() { # apply/discard by task ID from outside the repo; session-i
   ( cd / && "$D" discard "$repo" > "$T/d.out" 2>&1 ); check "discard of the main checkout is refused" grep -q "main checkout" "$T/d.out"
 }
 
-ALL=(t_T9 t_T11 t_T15 t_T20 t_T24 t_T25 t_T31 t_hooks t_cancel_and_tools t_timeout t_edges t_from_elsewhere)
+t_extra_credentials() {
+  fresh extra_creds
+  echo '[]' | scenario
+  local h1="$T/home1"
+  mkdir -p "$h1/.config/opencode"
+  cat > "$h1/.config/opencode/opencode.json" <<'EOF'
+{
+  // comment with {file:~/ignored-line-comment}
+  /* block with {file:~/ignored-block-comment} */
+  "provider": {
+    "basalt": {
+      "options": {
+        "apiKey": "{file:~/secrets/tilde-key}",
+        "headers": {
+          "X-Dollar": "Bearer {file:$HOME/secrets/dollar-key}",
+          "X-Brace": "{file:${HOME}/secrets/brace-key}",
+          "X-Rel": "{file:../basalt-connect/rel-key}",
+          "X-Dup": "{file:$HOME/secrets/tilde-key}",
+        },
+      },
+    },
+  },
+}
+EOF
+  HOME="$h1" start "with opencode.json"; check "launch with JSONC opencode.json succeeds" test $? = 0
+  local id1; id1=$(task_id); waitt "$id1"
+  check "extra-credentials.json extracted, expanded, resolved, deduplicated" python3 - "$(gate "$id1")/extra-credentials.json" "$h1" <<'EOF'
+import json, pathlib, sys
+got = json.load(open(sys.argv[1]))
+h = pathlib.Path(sys.argv[2])
+expected = [
+    str((h / "secrets/tilde-key").resolve()),
+    str((h / "secrets/dollar-key").resolve()),
+    str((h / "secrets/brace-key").resolve()),
+    str((h / ".config/basalt-connect/rel-key").resolve()),
+]
+assert isinstance(got, list), got
+assert got == expected, f"got={got!r} expected={expected!r}"
+EOF
+
+  local h2="$T/home_absent"
+  mkdir -p "$h2"
+  HOME="$h2" start "absent opencode.json"; check "launch without opencode.json succeeds" test $? = 0
+  local id2; id2=$(task_id); waitt "$id2"
+  check "absent opencode.json writes []" python3 -c "import json,sys; assert json.load(open(sys.argv[1])) == []" "$(gate "$id2")/extra-credentials.json"
+
+  local h3="$T/home_invalid"
+  mkdir -p "$h3/.config/opencode"
+  printf '{not valid json' > "$h3/.config/opencode/opencode.json"
+  HOME="$h3" start "invalid opencode.json"; check "launch with invalid opencode.json succeeds" test $? = 0
+  local id3; id3=$(task_id); waitt "$id3"
+  check "invalid opencode.json writes []" python3 -c "import json,sys; assert json.load(open(sys.argv[1])) == []" "$(gate "$id3")/extra-credentials.json"
+}
+
+t_T37() {
+  fresh T37
+  scenario <<'EOF'
+[{"tool": "shell", "command": "git config core.hooksPath .githooks", "norun": true}]
+EOF
+  start "t37 task1"; local id1; id1=$(task_id)
+  waitt "$id1"; check "task1 shell R5 escalates (exit 3)" test $? = 3
+  # Ensure pending/1.json carries segments (pre-0.3.1 gate.js compat; preserved if gate.js already wrote it).
+  python3 - "$(gate "$id1")/pending/1.json" <<'EOF'
+import json, sys
+p = sys.argv[1]
+req = json.load(open(p))
+if not req.get("segments"):
+    req["segments"] = [{"cwd": req.get("workdir", ""), "words": ["git", "config", "core.hooksPath", ".githooks"], "redirs": []}]
+    with open(p, "w") as f:
+        json.dump(req, f)
+EOF
+  "$D" approve "$id1" 1 --note "allow hooksPath" > /dev/null
+  check "approve succeeds" test $? = 0
+  check "approved-segments.json written with exact schema" python3 - "$(gate "$id1")/approved-segments.json" "$(gate "$id1")/pending/1.json" <<'EOF'
+import json, sys
+cache = json.load(open(sys.argv[1]))
+req = json.load(open(sys.argv[2]))
+assert isinstance(cache, dict) and isinstance(cache.get("segments"), list), cache
+assert cache["segments"] == req["segments"], f"cache={cache!r} req={req['segments']!r}"
+EOF
+  waitt "$id1"; check "task1 finishes (exit 0)" test $? = 0
+
+  # Deduplication + R8 exclusion on synthetic pending requests in task1
+  python3 - "$(gate "$id1")" <<'EOF'
+import json, pathlib, sys
+g = pathlib.Path(sys.argv[1])
+first = json.load(open(g / "approved-segments.json"))["segments"][0]
+# Duplicate segment request (#2)
+(g / "pending/2.json").write_text(json.dumps({"seq": 2, "action": "shell", "rule": "R5", "workdir": first["cwd"], "segments": [first]}))
+(g / "review/2.json").write_text(json.dumps({"verdict": "escalate", "reason": "R5"}))
+# R8 request (#3) should never be cached even if segments were present
+(g / "pending/3.json").write_text(json.dumps({"seq": 3, "action": "shell", "rule": "R8", "workdir": first["cwd"], "segments": [{"cwd": first["cwd"], "words": ["bash", "-c", "ls"], "redirs": []}]}))
+(g / "review/3.json").write_text(json.dumps({"verdict": "escalate", "reason": "R8"}))
+EOF
+  "$D" approve "$id1" 2 --by user --note "dup segment" > /dev/null
+  "$D" approve "$id1" 3 --note "r8 once" > /dev/null
+  check "deduplicates segments and skips R8" python3 - "$(gate "$id1")/approved-segments.json" <<'EOF'
+import json, sys
+segs = json.load(open(sys.argv[1]))["segments"]
+assert len(segs) == 1, segs
+EOF
+
+  # Second task must NOT inherit task1's approved-segments.json
+  start "t37 task2"; local id2; id2=$(task_id)
+  waitt "$id2"; check "task2 escalates (does not inherit task1 segments)" test $? = 3
+  check "task2 has no approved-segments.json" test ! -e "$(gate "$id2")/approved-segments.json"
+  "$D" deny "$id2" 1 "no" > /dev/null; waitt "$id2"
+
+  # Reviewer allow must NOT write approved-segments.json
+  echo "[{\"tool\": \"shell\", \"command\": \"echo x > $T/rev-allow.txt\"}]" | scenario
+  FAKE_REVIEW=allow start "t37 reviewer"; local id3; id3=$(task_id)
+  waitt "$id3"; check "reviewer allow finishes (exit 0)" test $? = 0
+  check "reviewer allow does not write approved-segments.json" test ! -e "$(gate "$id3")/approved-segments.json"
+}
+
+t_summary_truncation() {
+  fresh summary_trunc
+  python3 -c 'print("HEAD_MARKER"); print("\n".join("line-%02d-" % i + "x" * 45 for i in range(60))); print("TAIL_MARKER")' > big.txt
+  echo '[{"tool": "shell", "command": "cat big.txt"}]' | scenario
+  start "long output"; local id; id=$(task_id)
+  waitt "$id"; check "task finishes (exit 0)" test $? = 0
+  check "summary truncates opencode.out to <= 1200 chars keeping tail" python3 - "$T/wait.out" <<'EOF'
+import sys
+s = open(sys.argv[1]).read()
+start = s.index("=== opencode's answer:\n") + len("=== opencode's answer:\n")
+end = s.index("\n--- changed files:", start)
+ans = s[start:end]
+assert 0 < len(ans) <= 1200, f"len={len(ans)}"
+assert "TAIL_MARKER" in ans, "missing TAIL_MARKER"
+assert "HEAD_MARKER" not in ans, "HEAD_MARKER should be truncated"
+EOF
+  "$D" log "$id" > "$T/log.out"
+  check "log retains full output (both HEAD_MARKER and TAIL_MARKER)" python3 - "$T/log.out" <<'EOF'
+import sys
+s = open(sys.argv[1]).read()
+assert "HEAD_MARKER" in s and "TAIL_MARKER" in s, "log missing markers"
+EOF
+}
+
+ALL=(t_T9 t_T11 t_T15 t_T20 t_T24 t_T25 t_T31 t_hooks t_cancel_and_tools t_timeout t_edges t_from_elsewhere t_extra_credentials t_T37 t_summary_truncation)
 sel=("${@/#/t_}"); (( $# )) || sel=("${ALL[@]}")
 for CUR in "${sel[@]}"; do echo "== ${CUR#t_}"; ( "$CUR" ) ; done 2>&1 | tee "$ROOT/report.txt"
 p=$(grep -c '^  ok:' "$ROOT/report.txt"); f=$(grep -c '^  FAIL:' "$ROOT/report.txt")

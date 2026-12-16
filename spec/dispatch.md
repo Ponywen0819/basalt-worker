@@ -97,11 +97,13 @@ sequenceDiagram
 
 `skills/delegate/SKILL.md`，只允許 Claude 執行 `basalt-dispatch`：
 
-1. 寫自足的 prompt：目標、相關檔案、介面、限制，以及要 opencode 執行的驗證指令。
+- 委派門檻：單檔小改或「寫規格＋審查成本 ≥ 實作量」直接自己做；優先委派給 1 份規格對多模組、已有大測試套件、大量樣板／移植，以及唯讀偵察（掃大專案或長 log 產出精簡摘要回報給 Claude）。
+
+1. 寫自足的 prompt：目標、相關檔案、介面、限制、通用邊界自檢提示（極端數值／`-0.00`、互斥或半套設定、非預期路徑／目錄／格式錯誤），以及要 opencode 執行的驗證指令。
 2. `start`，記下任務 ID。
 3. 用背景執行掛 `wait`，然後繼續別的事或結束回合；不輪詢。任務進行中要跑很長的指令時也用背景執行，免得延遲通知。
 4. 結束碼 3：依 SEQ 逐一決定（判斷準則見 [gate.md §3.4](gate.md#34-判斷準則與升級給使用者)），都處理完再掛 `wait`。結束碼 0 或 1：審查。
-5. 審查：看完整 diff、自己跑測試，不採信 opencode 的回報；再 `apply`（不 commit）、修正，或 `discard`。
+5. 審查：看完整 diff（超過約 150 行時優先派乾淨上下文的 Reviewer Subagent 讀 `diff` 對照合約審查，只回報結論與具體缺陷清單以保持主對話精簡）、自己跑測試，不採信 opencode 的回報；再 `apply`（不 commit）、修正，或 `discard`。
 6. 總結：派了什麼、檢查了什麼、改了什麼、改動未 commit，以及送審數量與各由誰決定。
 
 status skill（`/basalt:status`，只能使用者叫用）執行 `basalt-dispatch status`。

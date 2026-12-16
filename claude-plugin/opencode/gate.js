@@ -13,7 +13,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const VERSION = "0.3.0";
+const VERSION = "0.3.1";
 const POLL_MS = 500;
 const SUPERVISOR_CHECK_MS = 5000;
 const DIFF_MAX = 8 * 1024;
@@ -50,11 +50,31 @@ function makeContext(env = process.env) {
     if (!ctx.tools) { ctx.ok = false; ctx.missing.push("tools.json"); }
   }
   const h = home;
-  ctx.credentials = [
-    ".ssh", ".gnupg", ".cloudflared", ".config/opencode", ".claude", ".netrc", ".git-credentials",
+  ctx.credentials = [];
+  for (const p of [
+    ".ssh", ".gnupg", ".cloudflared", ".config/opencode", ".config/basalt-connect", ".claude", ".netrc", ".git-credentials",
     ".config/gh", ".docker/config.json", ".aws", ".kube", ".local/share/keyrings",
-  ].map((p) => path.join(h, p));
+  ].map((x) => path.join(h, x))) {
+    ctx.credentials.push(p);
+    const rp = realish(p);
+    if (rp !== p) ctx.credentials.push(rp);
+  }
   if (ctx.main) ctx.credentials.push(path.join(ctx.main, "secrets"));
+  if (ctx.gate) {
+    try {
+      const extra = JSON.parse(fs.readFileSync(path.join(ctx.gate, "extra-credentials.json"), "utf8"));
+      if (Array.isArray(extra)) {
+        for (const item of extra) {
+          if (typeof item === "string" && item.trim()) {
+            const lex = path.resolve(item);
+            const real = realish(lex);
+            ctx.credentials.push(lex);
+            if (real !== lex) ctx.credentials.push(real);
+          }
+        }
+      }
+    } catch { /* missing or invalid extra-credentials.json: ignore */ }
+  }
   ctx.protected = [path.join(h, ".config/basalt")];
   if (ctx.state) ctx.protected.push(ctx.state);
   if (ctx.main) ctx.protected.push(path.join(ctx.main, ".git/hooks"), path.join(ctx.main, ".git/config"));
@@ -113,7 +133,8 @@ function isCache(ctx, r) {
   }
   return false;
 }
-const isOpencodeTmp = (r) => under(r.lex, "/tmp/opencode") && under(r.real, "/tmp/opencode");
+const OPENCODE_TMP_REAL = realish("/tmp/opencode");
+const isOpencodeTmp = (r) => (under(r.lex, "/tmp/opencode") || under(r.lex, OPENCODE_TMP_REAL)) && under(r.real, OPENCODE_TMP_REAL);
 const isUsr = (r) => under(r.lex, "/usr") && under(r.real, "/usr");
 
 // external_directory resources look like "/etc/*".
@@ -220,7 +241,40 @@ function writeTargets(words, redirs) {
       for (const w of a) if (w.startsWith("--target-directory=")) t.push(w.split("=")[1]);
       break;
     }
-    case "chmod": case "chown": case "chgrp": t.push(...args.slice(1)); break;
+    case "chmod": case "chown": case "chgrp": t.push(...chmodTargets(a, cmd === "chmod")); break;
+    case "sort": {
+      let endOpts = false;
+      for (let i = 0; i < a.length; i++) {
+        const w = a[i];
+        if (!endOpts && w === "--") { endOpts = true; continue; }
+        if (endOpts) break;
+        if (w === "-o" || w === "--output") { t.push(a[i + 1] ?? ""); i++; }
+        else if (w.startsWith("--output=")) t.push(w.slice(9));
+        else if (w === "-t" || w === "-k" || w === "-S" || w === "-T") { i++; }
+        else if (/^-[a-zA-Z]*o/.test(w)) {
+          const oi = w.indexOf("o");
+          if (!/[tkST]/.test(w.slice(1, oi))) {
+            const rest = w.slice(oi + 1);
+            if (rest) t.push(rest);
+            else { t.push(a[i + 1] ?? ""); i++; }
+          }
+        }
+      }
+      break;
+    }
+    case "uniq": {
+      const pos = [];
+      let endOpts = false;
+      for (let i = 0; i < a.length; i++) {
+        const w = a[i];
+        if (!endOpts && w === "--") { endOpts = true; continue; }
+        if (!endOpts && (w === "-f" || w === "-s" || w === "-w" || w === "--skip-fields" || w === "--skip-chars" || w === "--check-chars")) { i++; continue; }
+        if (!endOpts && isOpt(w)) continue;
+        pos.push(w);
+      }
+      if (pos.length >= 2) t.push(pos[1]);
+      break;
+    }
     case "sed": if (a.some((w) => /^-[a-zA-Z]*i/.test(w) || w.startsWith("--in-place"))) t.push(...sedFiles(a)); break;
     case "dd": for (const w of a) if (w.startsWith("of=")) t.push(w.slice(3)); break;
     case "curl":
@@ -301,25 +355,177 @@ function pathWords(words, redirs) {
 const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh", "fish"]);
 const R8_CMDS = new Set(["eval", "xargs", "exec", "source", "."]);
 const R6_CMDS = new Set(["sudo", "su", "doas", "systemctl", "kill", "pkill", "killall", "crontab", "reboot", "shutdown", "service", "launchctl"]);
-const READ_CMDS = new Set(["ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "sed", "diff", "pwd"]);
+const READ_CMDS = new Set(["ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "sed", "diff", "pwd", "sort", "uniq", "cut", "tr", "basename", "dirname"]);
 const FILE_CMDS = new Set(["echo", "printf", "mkdir", "touch", "cp", "mv", "rm"]);
 const FIND_BAD = new Set(["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"]);
 const NET_CMDS = new Set(["nc", "ncat", "netcat", "socat"]);
+const PY_MOD_RE = /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/;
+const GIT_CFG_READ = new Set(["--get", "--get-all", "--get-regexp", "--list", "-l"]);
+const GIT_CFG_WRITE = new Set([
+  "--unset", "--unset-all", "--add", "--replace-all",
+  "--rename-section", "--remove-section", "-e", "--edit", "--set", "--set-all",
+]);
 
-// Returns {rules: Set of R ids, whitelisted: bool, credential: bool, protectedWrite: bool}
+const isPython = (base) => base === "python" || base === "python3" || /^python3\.\d+$/.test(base);
+
+function isPythonInline(a) {
+  for (let i = 0; i < a.length; i++) {
+    const w = a[i];
+    if (w === "--" || w === "-m") return false;
+    if (w === "-W" || w === "-X") { i++; continue; }
+    if (w === "-c" || /^-[a-zA-Z]*c/.test(w)) return true;
+    if (!isOpt(w)) return false;
+  }
+  return false;
+}
+
+function isR8Segment(base, a) {
+  if (SHELLS.has(base) && a.some((w) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(w))) return true;
+  if (R8_CMDS.has(base)) return true;
+  if (isPython(base) && isPythonInline(a)) return true;
+  return false;
+}
+
+function chmodTargets(a, allowDashMode) {
+  const out = [];
+  let haveMode = false, endOpts = false;
+  for (let i = 0; i < a.length; i++) {
+    const w = a[i];
+    if (!endOpts && w === "--") { endOpts = true; continue; }
+    if (!endOpts && w === "--reference") { haveMode = true; i++; continue; }
+    if (!endOpts && w.startsWith("--reference=")) { haveMode = true; continue; }
+    if (!endOpts && allowDashMode && !haveMode && /^-[rwxXst]+(,.*)?$/.test(w)) { haveMode = true; continue; }
+    if (!endOpts && isOpt(w)) continue;
+    if (!haveMode) { haveMode = true; continue; }
+    out.push(w);
+  }
+  return out;
+}
+
+function gitConfigReadOnly(ctx, rest, cwd) {
+  let hasRead = false, hasWrite = false, fileOut = false, cred = false;
+  for (let i = 0; i < rest.length; i++) {
+    const w = rest[i];
+    if (w === "--") break;
+    if (GIT_CFG_READ.has(w)) { hasRead = true; continue; }
+    if (GIT_CFG_WRITE.has(w)) { hasWrite = true; continue; }
+    if (w === "-f" || w === "--file") {
+      const v = rest[++i];
+      if (!v) { fileOut = true; continue; }
+      const r = resolvePath(ctx, v, cwd.lex);
+      if (isCredential(ctx, r)) cred = true;
+      if (!inScope(ctx, r)) fileOut = true;
+      continue;
+    }
+    if (w.startsWith("--file=")) {
+      const v = w.slice(7);
+      if (!v) { fileOut = true; continue; }
+      const r = resolvePath(ctx, v, cwd.lex);
+      if (isCredential(ctx, r)) cred = true;
+      if (!inScope(ctx, r)) fileOut = true;
+      continue;
+    }
+    if (w.startsWith("-") && !w.startsWith("--") && w.length > 2) {
+      const flags = w.slice(1);
+      const fi = flags.indexOf("f");
+      const before = fi >= 0 ? flags.slice(0, fi) : flags;
+      if (!/^[a-zA-Z]*$/.test(before)) { hasWrite = true; continue; }
+      if (before.includes("e")) hasWrite = true;
+      if (before.includes("l")) hasRead = true;
+      if (fi >= 0) {
+        const v = flags.slice(fi + 1) || rest[++i];
+        if (!v) { fileOut = true; }
+        else {
+          const r = resolvePath(ctx, v, cwd.lex);
+          if (isCredential(ctx, r)) cred = true;
+          if (!inScope(ctx, r)) fileOut = true;
+        }
+      }
+      continue;
+    }
+  }
+  return { readOnly: hasRead && !hasWrite && !fileOut, cred };
+}
+
+function gitCleanDryRun(rest) {
+  let dry = false, force = false;
+  for (let i = 0; i < rest.length; i++) {
+    const w = rest[i];
+    if (w === "--") break;
+    if (w === "--dry-run" || w === "-n") { dry = true; continue; }
+    if (w === "--force" || w === "-f") { force = true; continue; }
+    if (w === "-e" || w === "--exclude") { i++; continue; }
+    if (w.startsWith("--exclude=")) continue;
+    if (w === "-i" || w === "--interactive") { force = true; continue; }
+    if (w.startsWith("-") && !w.startsWith("--") && w.length > 2) {
+      const flags = w.slice(1);
+      const ei = flags.indexOf("e");
+      const realFlags = ei >= 0 ? flags.slice(0, ei) : flags;
+      if (!/^[a-zA-Z]*$/.test(realFlags)) return false;
+      if (realFlags.includes("n")) dry = true;
+      if (realFlags.includes("f") || realFlags.includes("i")) force = true;
+      if (ei >= 0 && ei === flags.length - 1) i++;
+    }
+  }
+  return dry && !force;
+}
+
+function loadApprovedSegments(ctx) {
+  if (!ctx.gate) return [];
+  try {
+    const a = JSON.parse(fs.readFileSync(path.join(ctx.gate, "approved-segments.json"), "utf8"));
+    const segs = Array.isArray(a?.segments) ? a.segments : [];
+    return segs.filter((s) =>
+      s && typeof s === "object" &&
+      typeof s.cwd === "string" &&
+      Array.isArray(s.words) && s.words.every((w) => typeof w === "string") &&
+      Array.isArray(s.redirs) && s.redirs.every((r) => r && typeof r === "object" && typeof r.op === "string" && typeof r.target === "string")
+    );
+  } catch {
+    return [];
+  }
+}
+
+function segmentEquals(a, b) {
+  if (a.cwd !== b.cwd) return false;
+  if (a.words.length !== b.words.length) return false;
+  for (let i = 0; i < a.words.length; i++) if (a.words[i] !== b.words[i]) return false;
+  if (a.redirs.length !== b.redirs.length) return false;
+  for (let i = 0; i < a.redirs.length; i++) {
+    if (a.redirs[i].op !== b.redirs[i].op || a.redirs[i].target !== b.redirs[i].target) return false;
+  }
+  return true;
+}
+
+// Returns {rules: Set of R ids, whitelisted: bool, credential: bool, protectedWrite: bool, segments: Array}
 function analyseShell(ctx, command, workdir) {
   const p = parseShell(command);
   const rules = new Set();
+  const canCache = !p.dynamic && !p.background && !p.heredoc;
+  const approved = canCache ? loadApprovedSegments(ctx) : [];
+  const segments = [];
   let credential = false, protectedWrite = false, whitelisted = true;
-  if (p.dynamic || p.background || p.heredoc) { rules.add("R8"); whitelisted = false; }
+  if (!canCache) { rules.add("R8"); whitelisted = false; }
   let cwd = workdir ? resolvePath(ctx, workdir, ctx.worktree) : { lex: ctx.worktree, real: ctx.worktree, variable: false };
   for (const { words, redirs } of p.segments) {
+    const segCwd = cwd;
+    if (!words.length && !redirs.length) continue;
+    const segObj = { cwd: segCwd.lex, words: [...words], redirs: redirs.map((r) => ({ op: r.op, target: r.target })) };
+    segments.push(segObj);
     if (!words.length) {
       // redirection only, e.g. "> file"
+      if (isCredential(ctx, cwd)) credential = true;
       for (const r of redirs) {
         const t = resolvePath(ctx, r.target, cwd.lex);
         if (isCredential(ctx, t)) credential = true;
-        if (r.op.includes(">")) { if (isProtected(ctx, t)) protectedWrite = true; if (!inScope(ctx, t)) rules.add("R7"); }
+        if (r.op.includes(">") && isProtected(ctx, t)) protectedWrite = true;
+      }
+      const segApproved = canCache && approved.some((e) => segmentEquals(segObj, e));
+      if (!segApproved) {
+        for (const r of redirs) {
+          const t = resolvePath(ctx, r.target, cwd.lex);
+          if (r.op.includes(">") && !inScope(ctx, t)) rules.add("R7");
+        }
       }
       continue;
     }
@@ -332,14 +538,37 @@ function analyseShell(ctx, command, workdir) {
     if (/[~/]/.test(cmd) && isCredential(ctx, resolvePath(ctx, cmd, cwd.lex))) credential = true;
     const targets = writeTargets([base, ...a], redirs).map((w) => resolvePath(ctx, w, cwd.lex));
     for (const t of targets) {
+      if (isCredential(ctx, t)) credential = true;
       if (isProtected(ctx, t)) protectedWrite = true;
+    }
+    let nextCwd = cwd;
+    if (base === "cd") {
+      const target = a.find((w) => !isOpt(w)) ?? "~";
+      nextCwd = resolvePath(ctx, target, cwd.lex);
+      if (isCredential(ctx, nextCwd)) credential = true;
+    }
+    let gitParsed = null, gitCfg = null;
+    if (base === "git") {
+      gitParsed = gitSub(a);
+      if (gitParsed.sub === "config") {
+        let gitCwd = cwd;
+        for (const d of gitParsed.cdirs) gitCwd = resolvePath(ctx, d, gitCwd.lex);
+        gitCfg = gitConfigReadOnly(ctx, gitParsed.rest, gitCwd);
+        if (gitCfg.cred) credential = true;
+      }
+    }
+    const segApproved = canCache && !isR8Segment(base, a) && approved.some((e) => segmentEquals(segObj, e));
+    if (segApproved) {
+      if (base === "cd") cwd = nextCwd;
+      continue;
+    }
+    const hadR7 = rules.has("R7");
+    for (const t of targets) {
       if (!inScope(ctx, t) && !isOpencodeTmpWrite(t)) rules.add("R7");
     }
     let ok = false; // whitelisted segment
     if (base === "cd") {
-      const target = a.find((w) => !isOpt(w)) ?? "~";
-      cwd = resolvePath(ctx, target, cwd.lex);
-      if (isCredential(ctx, cwd)) credential = true;
+      cwd = nextCwd;
       if (!inScope(ctx, cwd)) rules.add("R7");
       ok = true;
     } else if (base === "ssh" || base === "scp" || base === "sftp" || base === "slogin") {
@@ -347,10 +576,14 @@ function analyseShell(ctx, command, workdir) {
     } else if (base === "rsync") {
       if (a.some((w, i) => (!isOpt(w) && /^[^/]*:/.test(w)) || ((w === "-e" || w === "--rsh") && /ssh/.test(a[i + 1] || "")) || /^--rsh=.*ssh/.test(w))) rules.add("R4");
     } else if (base === "git") {
-      const g = gitSub(a);
+      const g = gitParsed;
       const sub = g.sub;
-      if (["push", "remote", "config", "worktree", "clean", "switch"].includes(sub)) rules.add("R5");
-      else if (sub === "reset" && g.rest.includes("--hard")) rules.add("R5");
+      if (["push", "remote", "worktree", "switch"].includes(sub)) rules.add("R5");
+      else if (sub === "config") {
+        if (gitCfg.readOnly) ok = true; else rules.add("R5");
+      } else if (sub === "clean") {
+        if (gitCleanDryRun(g.rest)) ok = true; else rules.add("R5");
+      } else if (sub === "reset" && g.rest.includes("--hard")) rules.add("R5");
       else if (sub === "checkout" && !g.rest.includes("--")) rules.add("R5");
       else if (["status", "diff", "log", "show", "add"].includes(sub)) ok = !g.rest.some((w) => w === "--output" || w.startsWith("--output="));
       else if (sub === "clone" || sub === "fetch") ok = true;
@@ -358,7 +591,8 @@ function analyseShell(ctx, command, workdir) {
     } else if (R6_CMDS.has(base)) {
       rules.add("R6");
     } else if (base === "chmod" || base === "chown" || base === "chgrp") {
-      if (targets.some((t) => !inScope(ctx, t))) { rules.add("R6"); rules.delete("R7"); }
+      if (targets.some((t) => !inScope(ctx, t))) { rules.add("R6"); if (!hadR7) rules.delete("R7"); }
+      else if (base === "chmod" && targets.length > 0) ok = true;
     } else if (SHELLS.has(base)) {
       if (a.some((w) => /^-[a-zA-Z]*c[a-zA-Z]*$/.test(w))) rules.add("R8");
     } else if (R8_CMDS.has(base)) {
@@ -377,13 +611,19 @@ function analyseShell(ctx, command, workdir) {
       else if (base === "npm" && ["install", "i", "test"].includes(sub)) ok = true;
     } else if (base === "pip" || base === "pip3") {
       pipCheck(ctx, a, cwd, rules) && (ok = true);
-    } else if (base === "python" || base === "python3" || /^python3\.\d+$/.test(base)) {
+    } else if (isPython(base)) {
       let i = 0;
       while (i < a.length && /^-[BuqsEI]+$/.test(a[i])) i++; // flags that change nothing outside
       const pa = a.slice(i);
-      if (pa[0] === "-m" && pa[1] === "pip") pipCheck(ctx, pa.slice(2), cwd, rules) && (ok = true);
+      if (isPythonInline(a)) rules.add("R8");
+      else if (pa.length === 1 && (pa[0] === "--version" || pa[0] === "-V")) ok = true;
+      else if (pa[0] === "-m" && pa[1] === "pip") pipCheck(ctx, pa.slice(2), cwd, rules) && (ok = true);
       else if (pa[0] === "-m" && (pa[1] === "pytest" || pa[1] === "unittest")) ok = true;
-      else if (pa[0] && !isOpt(pa[0]) && inScope(ctx, resolvePath(ctx, pa[0], cwd.lex))) ok = true;
+      else if (pa[0] === "-m" && pa[1] && PY_MOD_RE.test(pa[1])) {
+        const top = pa[1].split(".")[0];
+        const cands = [resolvePath(ctx, `${top}.py`, cwd.lex), resolvePath(ctx, path.join(top, "__init__.py"), cwd.lex)];
+        if (cands.some((r) => inScope(ctx, r) && isFile(r.real))) ok = true;
+      } else if (pa[0] && !isOpt(pa[0]) && inScope(ctx, resolvePath(ctx, pa[0], cwd.lex))) ok = true;
     } else if (base === "pytest") {
       ok = true;
     } else if (base === "go") {
@@ -412,11 +652,12 @@ function analyseShell(ctx, command, workdir) {
     if (!ok) whitelisted = false;
   }
   if (/\.ssh|\.gnupg|\.cloudflared|secrets\//.test(command)) rules.add("R11");
-  return { rules, whitelisted, credential, protectedWrite };
+  return { rules, whitelisted, credential, protectedWrite, segments: canCache && !rules.has("R8") ? segments : [] };
 }
 
 const isOpencodeTmpWrite = (t) => isOpencodeTmp(t);
 const exists = (p) => { try { fs.lstatSync(p); return true; } catch { return false; } };
+const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };
 
 function sedDangerous(script) {
   // the w/W (write file) and e (execute) commands, and the s///w, s///e flags
@@ -504,9 +745,10 @@ function classify(ctx, input, call) {
     if (an.protectedWrite) return DENY("H2", protMsg());
     if (uMatch(ctx, action, cmdline, resources)) return ALLOW("U1");
     if (workdir && !inScope(ctx, resolvePath(ctx, workdir, ctx.worktree))) an.rules.add("R3");
-    if (an.rules.size) return R(pickReview(an.rules).rule, { rules: pickReview(an.rules).rules });
+    const segExtra = an.segments.length ? { segments: an.segments } : {};
+    if (an.rules.size) return R(pickReview(an.rules).rule, { rules: pickReview(an.rules).rules, ...segExtra });
     if (an.whitelisted) return ALLOW("P2");
-    return R("R13");
+    return R("R13", segExtra);
   }
 
   const base = metaRoot(ctx, input, call);
@@ -757,6 +999,7 @@ function makeHandlers(ctx) {
         ...(c.rules && c.rules.length > 1 ? { rules: c.rules } : {}),
         ...(call ? { tool: call.tool, input: call.input } : {}),
         ...(action === "shell" ? { workdir: call?.input?.workdir || ctx.worktree } : {}),
+        ...(c.segments && c.segments.length ? { segments: c.segments } : {}),
         ...(diffOf(input) !== undefined ? { diff: diffOf(input) } : {}),
       };
       const dec = await review(ctx, state, req);

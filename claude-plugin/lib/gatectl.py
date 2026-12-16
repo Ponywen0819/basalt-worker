@@ -62,6 +62,10 @@ RULE_TEXT = {
 }
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_JSONC_COMMENT = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
+_JSONC_COMMA = re.compile(r'"(?:\\.|[^"\\])*"|,\s*(?=[}\]])')
+_FILE_REF = re.compile(r"\{file:((?:\$\{[^}]*\}|[^{}])+)\}")
+_HOME_VAR = re.compile(r"\$\{HOME\}|\$HOME(?![A-Za-z0-9_])")
 
 
 def die(msg, code=1):
@@ -424,6 +428,53 @@ def child_env(tid, m):
     return env
 
 
+def _strip_jsonc(text):
+    no_comments = _JSONC_COMMENT.sub(lambda m: m.group(0) if m.group(0).startswith('"') else " ", text)
+    return _JSONC_COMMA.sub(lambda m: m.group(0) if m.group(0).startswith('"') else "", no_comments)
+
+
+def _walk_json_strings(obj):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from _walk_json_strings(item)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _walk_json_strings(v)
+
+
+def extract_extra_credentials(oc_src):
+    """Scan oc_src/opencode.json for {file:...} references -> deduplicated abs paths."""
+    cfg_path = Path(oc_src) / "opencode.json"
+    try:
+        raw_text = cfg_path.read_text(encoding="utf-8-sig")
+        data = json.loads(_strip_jsonc(raw_text))
+    except (OSError, ValueError):
+        return []
+    home_str = str(HOME)
+    seen = set()
+    out = []
+    for s in _walk_json_strings(data):
+        for m in _FILE_REF.finditer(s):
+            ref = m.group(1).strip()
+            if not ref:
+                continue
+            if ref == "~":
+                ref = home_str
+            elif ref.startswith("~/"):
+                ref = home_str + ref[1:]
+            ref = _HOME_VAR.sub(lambda _: home_str, ref)
+            try:
+                resolved = str((Path(oc_src) / ref).resolve())
+            except OSError:
+                resolved = os.path.abspath(os.path.join(str(oc_src), ref))
+            if resolved not in seen:
+                seen.add(resolved)
+                out.append(resolved)
+    return out
+
+
 def cmd_launch(args):
     import argparse
     ap = argparse.ArgumentParser(prog="launch")
@@ -453,6 +504,7 @@ def cmd_launch(args):
                 link.symlink_to(e)
     (oc_dst / "plugins").mkdir(exist_ok=True)
     shutil.copy(GATE_JS, oc_dst / "plugins" / "gate.js")
+    write_json(g / "extra-credentials.json", extract_extra_credentials(oc_src))
     m = {
         "id": tid, "title": a.title or tid, "worktree": a.worktree, "main": a.main, "base": a.base,
         "in_place": a.in_place, "no_reviewer": a.no_reviewer, "reviewer_model": cfg["reviewer"]["model"],
@@ -725,7 +777,7 @@ def summary(tid):
     lines.append("=== " + decision_counts(tid))
     lines.append("=== opencode's answer:")
     try:
-        lines.append(ANSI.sub("", (tdir(tid) / "opencode.out").read_text(errors="replace")).strip()[-6000:])
+        lines.append(ANSI.sub("", (tdir(tid) / "opencode.out").read_text(errors="replace")).strip()[-1200:])
     except OSError:
         pass
     if m["status"] != "done":
@@ -836,19 +888,51 @@ def parse_decide(args, need_note):
     return a
 
 
+def append_approved_segments(tid, new_segments):
+    valid = [
+        {
+            "cwd": s["cwd"],
+            "words": s["words"],
+            "redirs": [{"op": r["op"], "target": r["target"]} for r in s["redirs"]],
+        }
+        for s in new_segments
+        if isinstance(s, dict)
+        and isinstance(s.get("cwd"), str)
+        and isinstance(s.get("words"), list)
+        and all(isinstance(w, str) for w in s["words"])
+        and isinstance(s.get("redirs"), list)
+        and all(
+            isinstance(r, dict) and isinstance(r.get("op"), str) and isinstance(r.get("target"), str)
+            for r in s["redirs"]
+        )
+    ]
+    if not valid:
+        return
+    path = gdir(tid) / "approved-segments.json"
+    existing = read_json(path, {"segments": []})
+    segs = existing.get("segments", []) if isinstance(existing, dict) and isinstance(existing.get("segments"), list) else []
+    seen = {json.dumps(s, sort_keys=True) for s in segs}
+    for s in valid:
+        key = json.dumps(s, sort_keys=True)
+        if key not in seen:
+            seen.add(key)
+            segs.append(s)
+    write_json(path, {"segments": segs})
+
+
 def cmd_approve(args):
     a = parse_decide(args, True)
     if a.message:
         die("unexpected arguments: " + " ".join(a.message))
     tid = resolve_task(a.task)
     decide_check(tid, a.seq)
+    req = request(tid, a.seq) or {}
     dec = {"decision": "allow", "by": a.by, "note": a.note, "time": now_iso()}
     if a.pattern is not None:
         if a.by != "user":
             die("--pattern needs --by user: only the user can widen the allow list")
         if not re.sub(r"[\s*?]", "", a.pattern):
             die("--pattern must contain more than wildcards")
-        req = request(tid, a.seq) or {}
         targets = [(req.get("input") or {}).get("command") or " && ".join(map(str, req.get("resources") or []))] \
             if req.get("action") == "shell" else [str(x) for x in req.get("resources") or []]
         if not targets or not all(glob_match(a.pattern, t) for t in targets):
@@ -858,6 +942,14 @@ def cmd_approve(args):
         pats.append({"pattern": a.pattern, "seq": a.seq, "note": a.note, "time": now_iso()})
         write_json(gdir(tid) / "allow.json", {"patterns": pats})
         dec["pattern"] = a.pattern
+    if (
+        req.get("action") == "shell"
+        and req.get("rule") != "R8"
+        and "R8" not in (req.get("rules") or [])
+        and isinstance(req.get("segments"), list)
+        and req.get("segments")
+    ):
+        append_approved_segments(tid, req["segments"])
     write_json(gdir(tid) / "decisions" / f"{a.seq}.json", dec)
     print(f"approved request {a.seq} of {tid} (by {a.by})" + (f"; pattern added for this task: {a.pattern}" if a.pattern else ""))
 
@@ -952,8 +1044,11 @@ def cmd_log(args):
             print(f"=== reviewer error on #{e.get('seq')}: {e.get('error')}")
     except (OSError, ValueError):
         pass
-    print("=== opencode output (last 40 lines):")
-    print(tail(tdir(tid) / "opencode.out", 40))
+    print("=== opencode output:")
+    try:
+        print(ANSI.sub("", (tdir(tid) / "opencode.out").read_text(errors="replace")).strip())
+    except OSError:
+        pass
 
 
 def cmd_tools(args):

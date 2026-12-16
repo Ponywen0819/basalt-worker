@@ -18,13 +18,17 @@ instead of trying.
 
 ## What to delegate
 
-Good fits: one clear change with a way to check it.
-- implement a function or small module against a stated interface, with tests
-- write or extend tests for existing code
-- mechanical refactors (rename, extract, move) with a test suite to run
-- boilerplate, docs, type annotations, small bug fixes with a known cause
+Good fits: one clear change with a way to check it, where writing the spec and
+reviewing the result clearly costs less than implementing it yourself.
+- one shared spec fanned out across multiple modules
+- implementation or mechanical refactors backed by an existing large test suite
+- writing or extending tests for existing code
+- boilerplate, porting, docs, type annotations, well-isolated bug fixes
+- read-only scouting: have the local model scan a large codebase or long logs
+  and return a compact summary to you
 
-Keep for yourself: design decisions, ambiguous requirements, security-sensitive
+Keep for yourself: small single-file edits, tasks where spec + review cost >=
+implementation, design decisions, ambiguous requirements, security-sensitive
 code, changes spanning many files that must stay consistent, and anything the
 user wants your own judgment on.
 
@@ -47,8 +51,11 @@ worktree runs freely. Operations that reach outside it pause:
 1. **Write a self-contained prompt.** opencode does not see this conversation.
    Include: the goal, the files involved, the interface or behaviour expected,
    constraints (style, no new dependencies, do not touch X), and the exact
-   command to verify (e.g. `python3 -m pytest tests/test_x.py`). Ask it to run
-   that command and to end with a one-paragraph summary.
+   command to verify (e.g. `python3 -m pytest tests/test_x.py`). Add a brief
+   edge-case self-check reminder covering extreme numeric values (including
+   `-0.00`), mutually exclusive or partial config options, and unexpected
+   paths, directories, or format errors. Ask it to run the verify command and
+   to end with a one-paragraph summary.
 
 2. **Start it** from inside the repository, prompt on stdin, and note the task ID:
 
@@ -116,7 +123,12 @@ worktree runs freely. Operations that reach outside it pause:
 
 6. **Review.**
    - `basalt-dispatch diff TASK` shows the full diff, new files included.
-   - Read the diff yourself. Check it does what was asked and nothing else.
+   - For small diffs, read the diff yourself and check it does what was asked
+     and nothing else.
+   - When the diff exceeds ~150 lines, prefer spawning a clean-context Reviewer
+     Subagent to read `basalt-dispatch diff TASK` against the contract and
+     report back only the verdict and concrete defect list, keeping the main
+     conversation lean.
    - Run the tests or checks yourself in the worktree (`cd <worktree> && ...`);
      do not rely on opencode's own report that they passed.
 

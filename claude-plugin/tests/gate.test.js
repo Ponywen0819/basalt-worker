@@ -179,7 +179,7 @@ test("shell parsing details", () => {
   expect(sh(c, "find . -name '*.py' -exec rm {} +")).toMatchObject({ rule: "R13" });
   expect(sh(c, "sed -i 's/a/b/' old.py")).toMatchObject({ result: "allow" });
   expect(sh(c, "sed 's/a/b/w /tmp/x' old.py")).toMatchObject({ result: "review" });
-  expect(sh(c, "python3 -c 'print(1)'")).toMatchObject({ rule: "R13" });
+  expect(sh(c, "python3 -c 'print(1)'")).toMatchObject({ rule: "R8" });
   expect(sh(c, "python3 old.py")).toMatchObject({ result: "allow" });
   expect(sh(c, "git status && git log --oneline -3")).toMatchObject({ result: "allow" });
   expect(sh(c, "git checkout -b x")).toMatchObject({ rule: "R5" });
@@ -268,4 +268,239 @@ test("R14 tool review waits for a decision and throws on deny", async () => {
   expect(JSON.parse(fs.readFileSync(path.join(g5, "pending/1.json"), "utf8"))).toMatchObject({ layer: "tool", rule: "R14", action: "websearch" });
   fs.writeFileSync(path.join(g5, "decisions/1.json"), JSON.stringify({ decision: "deny", by: "reviewer", message: "search is not needed for this task" }));
   await expect(p).rejects.toThrow("search is not needed for this task");
+});
+
+test("T34 basalt-connect API key and extra-credentials.json are denied by H1", async () => {
+  expect(G.VERSION).toBe("0.3.1");
+  const g34 = path.join(root, "gate-t34");
+  const customDir = path.join(root, "custom-secrets");
+  const customKey = path.join(customDir, "basalt-api-key");
+  fs.mkdirSync(g34, { recursive: true });
+  fs.mkdirSync(customDir, { recursive: true });
+  fs.mkdirSync(path.join(home, ".config/basalt-connect"), { recursive: true });
+  fs.writeFileSync(path.join(home, ".config/basalt-connect/api-key"), "secret\n");
+  fs.writeFileSync(customKey, "custom-secret\n");
+  fs.writeFileSync(path.join(g34, "tools.json"), JSON.stringify(DEFAULT_TOOLS));
+  fs.writeFileSync(path.join(g34, "extra-credentials.json"), JSON.stringify([customKey, "", "   "]));
+  const symLink = path.join(wt, "link-to-custom-key");
+  try { fs.unlinkSync(symLink); } catch {}
+  fs.symlinkSync(customKey, symLink);
+
+  const c = G.makeContext(env({ BASALT_GATE_DIR: g34 }));
+  for (const cmd of [
+    "cat ~/.config/basalt-connect/api-key",
+    "cat $HOME/.config/basalt-connect/api-key",
+    "cd ~/.config/basalt-connect && cat api-key",
+    `cat ${customKey}`,
+    "cat link-to-custom-key",
+  ]) {
+    expect([cmd, sh(c, cmd)]).toEqual([cmd, expect.objectContaining({ result: "deny", rule: "H1" })]);
+  }
+  expect(act(c, "read", [path.join(home, ".config/basalt-connect/api-key")])).toMatchObject({ result: "deny", rule: "H1" });
+  expect(act(c, "external_directory", [path.join(home, ".config/basalt-connect") + "/*"])).toMatchObject({ result: "deny", rule: "H1" });
+  expect(act(c, "read", [customKey])).toMatchObject({ result: "deny", rule: "H1" });
+  expect(act(c, "read", ["link-to-custom-key"])).toMatchObject({ result: "deny", rule: "H1" });
+
+  // H1 denies immediately without creating any pending review request.
+  const h = G.makeHandlers(c);
+  const inp = { action: "shell", resources: ["cat ~/.config/basalt-connect/api-key"], source: { id: "t34-1" } };
+  await h.onTool({ tool: "shell", id: "t34-1", input: { command: "cat ~/.config/basalt-connect/api-key" } });
+  await h.onPermission(inp);
+  expect(inp.effect).toBe("deny");
+  expect(fs.existsSync(path.join(g34, "pending"))).toBe(false);
+
+  // R11 must NOT include basalt-connect (so normal repo grep is allowed).
+  expect(sh(c, 'grep -r "basalt-connect" src/')).toMatchObject({ result: "allow", rule: "P2" });
+
+  // Invalid extra-credentials.json is ignored gracefully.
+  fs.writeFileSync(path.join(g34, "extra-credentials.json"), "{not valid json");
+  const cBad = G.makeContext(env({ BASALT_GATE_DIR: g34 }));
+  expect(cBad.ok).toBe(true);
+  expect(sh(cBad, "cat ~/.config/basalt-connect/api-key")).toMatchObject({ result: "deny", rule: "H1" });
+  expect(sh(cBad, "ls")).toMatchObject({ result: "allow", rule: "P2" });
+});
+
+test("T35 worktree whitelist refinements: filters, python version/module, in-scope chmod", () => {
+  fs.mkdirSync(path.join(wt, "mypkg"), { recursive: true });
+  fs.writeFileSync(path.join(wt, "mypkg/__init__.py"), "");
+  fs.mkdirSync(path.join(wt, ".githooks"), { recursive: true });
+  fs.writeFileSync(path.join(wt, ".githooks/pre-commit"), "#!/bin/sh\n");
+  const outsidePy = path.join(root, "outside_mod.py");
+  fs.writeFileSync(outsidePy, "print(1)\n");
+  const evilMod = path.join(wt, "evilmod.py");
+  try { fs.unlinkSync(evilMod); } catch {}
+  fs.symlinkSync(outsidePy, evilMod);
+
+  const c = ctx();
+  // Text filters in READ_CMDS
+  expect(sh(c, "find . -type f | sort | uniq")).toMatchObject({ result: "allow", rule: "P2" });
+  expect(sh(c, "cut -d: -f1 old.py | tr a-z A-Z")).toMatchObject({ result: "allow", rule: "P2" });
+  expect(sh(c, "basename src/foo.py && dirname src/foo.py")).toMatchObject({ result: "allow", rule: "P2" });
+  // Output flags on sort/uniq still enforce write scope & H2
+  expect(sh(c, "sort -o /tmp/out old.py")).toMatchObject({ result: "review", rule: "R7" });
+  expect(sh(c, "uniq old.py /tmp/out")).toMatchObject({ result: "review", rule: "R7" });
+  expect(sh(c, `sort -o ${gate}/decisions/1.json old.py`)).toMatchObject({ result: "deny", rule: "H2" });
+  expect(sh(c, `uniq old.py ${gate}/decisions/1.json`)).toMatchObject({ result: "deny", rule: "H2" });
+
+  // Python version queries & in-scope modules
+  expect(sh(c, "python3 --version")).toMatchObject({ result: "allow", rule: "P2" });
+  expect(sh(c, "python3 -V")).toMatchObject({ result: "allow", rule: "P2" });
+  expect(sh(c, "python3 -B -V")).toMatchObject({ result: "allow", rule: "P2" });
+  expect(sh(c, "python --version")).toMatchObject({ result: "allow", rule: "P2" });
+  expect(sh(c, "python3 --version old.py")).toMatchObject({ result: "review", rule: "R13" });
+  expect(sh(c, "python3 -V -c 'print(1)'")).toMatchObject({ result: "review", rule: "R8" });
+  expect(sh(c, "python3 -m mypkg")).toMatchObject({ result: "allow", rule: "P2" });
+  expect(sh(c, "python3 -m mypkg.sub --flag")).toMatchObject({ result: "allow", rule: "P2" });
+  expect(sh(c, "python3 -m old")).toMatchObject({ result: "allow", rule: "P2" });
+  expect(sh(c, "python3 -m http.server")).toMatchObject({ result: "review", rule: "R13" });
+  expect(sh(c, "python3 -m ../old")).toMatchObject({ result: "review", rule: "R13" });
+  expect(sh(c, "python3 -m evilmod")).toMatchObject({ result: "review", rule: "R13" });
+  expect(sh(c, 'python3 -c "print(1)"')).toMatchObject({ result: "review", rule: "R8" });
+  expect(sh(c, 'python3 -B -c "print(1)"')).toMatchObject({ result: "review", rule: "R8" });
+
+  // chmod in-scope vs out-of-scope / chown / chgrp
+  expect(sh(c, "chmod +x .githooks/pre-commit")).toMatchObject({ result: "allow", rule: "P2" });
+  expect(sh(c, "chmod 755 old.py")).toMatchObject({ result: "allow", rule: "P2" });
+  expect(sh(c, "chmod -x old.py")).toMatchObject({ result: "allow", rule: "P2" });
+  expect(sh(c, "chmod +x /tmp/x")).toMatchObject({ result: "review", rule: "R6" });
+  expect(sh(c, "chmod -x /tmp/x old.py")).toMatchObject({ result: "review", rule: "R6" });
+  expect(sh(c, "chmod --reference=old.py /tmp/x old.py")).toMatchObject({ result: "review", rule: "R6" });
+  expect(sh(c, "chmod +x")).toMatchObject({ result: "review", rule: "R13" });
+  expect(sh(c, "chown user old.py")).toMatchObject({ result: "review", rule: "R13" });
+  expect(sh(c, "chgrp group old.py")).toMatchObject({ result: "review", rule: "R13" });
+  expect(sh(c, "chown user /tmp/x")).toMatchObject({ result: "review", rule: "R6" });
+});
+
+test("T36 R5 split: read-only git config and dry-run git clean are allowed", () => {
+  const c = ctx();
+  // Read-only git config -> P2
+  for (const cmd of [
+    "git config --get core.hooksPath",
+    "git config --get-all user.name",
+    "git config --get-regexp '^core\\.'",
+    "git config --list",
+    "git config -l",
+    "git config --list -f .gitmodules",
+  ]) {
+    expect([cmd, sh(c, cmd)]).toEqual([cmd, expect.objectContaining({ result: "allow", rule: "P2" })]);
+  }
+  // Mutating or out-of-scope-file git config -> R5
+  for (const cmd of [
+    "git config core.hooksPath .githooks",
+    "git config --unset user.name",
+    "git config --get --unset user.name",
+    "git config --list --add user.name x",
+    "git config --list -e",
+    "git config -le",
+    "git config --list --set core.hooksPath .githooks",
+    "git config --list -f /etc/gitconfig",
+    "git config --list --file=/etc/gitconfig",
+    "git config -- --list",
+  ]) {
+    expect([cmd, sh(c, cmd)]).toEqual([cmd, expect.objectContaining({ result: "review", rule: "R5" })]);
+  }
+  // Credential file via -f/--file -> H1
+  expect(sh(c, "git config --list -f ~/.config/basalt-connect/api-key")).toMatchObject({ result: "deny", rule: "H1" });
+  expect(sh(c, "git config -lf~/.ssh/config")).toMatchObject({ result: "deny", rule: "H1" });
+
+  // Dry-run git clean -> P2
+  for (const cmd of ["git clean -n", "git clean --dry-run", "git clean -nd", "git clean -ndx", "git clean -e '*.log' -nd", "git clean -nde*.log", "git clean -e*.log -n"]) {
+    expect([cmd, sh(c, cmd)]).toEqual([cmd, expect.objectContaining({ result: "allow", rule: "P2" })]);
+  }
+  // Forced, interactive, or non-dry-run git clean -> R5
+  for (const cmd of [
+    "git clean -fd",
+    "git clean -n -f",
+    "git clean -nf",
+    "git clean -fn",
+    "git clean --dry-run --force",
+    "git clean -ni",
+    "git clean -n -fe*.log",
+    "git clean -n -fe.env",
+    "git clean -n -ie*.txt",
+    "git clean -fe*.log -n",
+    "git clean -e -n",
+    "git clean -- -n",
+    "git clean",
+  ]) {
+    expect([cmd, sh(c, cmd)]).toEqual([cmd, expect.objectContaining({ result: "review", rule: "R5" })]);
+  }
+});
+
+test("T37 same-task atomic segment approval cache", async () => {
+  const g37a = path.join(root, "gate-t37a");
+  const g37b = path.join(root, "gate-t37b");
+  fs.mkdirSync(g37a, { recursive: true });
+  fs.mkdirSync(g37b, { recursive: true });
+  fs.writeFileSync(path.join(g37a, "tools.json"), JSON.stringify(DEFAULT_TOOLS));
+  fs.writeFileSync(path.join(g37b, "tools.json"), JSON.stringify(DEFAULT_TOOLS));
+
+  const ca = G.makeContext(env({ BASALT_GATE_DIR: g37a }));
+  const cb = G.makeContext(env({ BASALT_GATE_DIR: g37b }));
+  const ha = G.makeHandlers(ca);
+
+  // 1. Trigger review for git config and verify pending/<SEQ>.json includes normalized segments.
+  const cmd1 = "git config core.hooksPath .githooks";
+  await ha.onTool({ tool: "shell", id: "t37-1", input: { command: cmd1 } });
+  const inp1 = { action: "shell", resources: [cmd1], source: { id: "t37-1" } };
+  const p1 = ha.onPermission(inp1);
+  for (let i = 0; i < 40 && !fs.existsSync(path.join(g37a, "pending/1.json")); i++) await Bun.sleep(50);
+  const req1 = JSON.parse(fs.readFileSync(path.join(g37a, "pending/1.json"), "utf8"));
+  expect(req1.rule).toBe("R5");
+  expect(req1.segments).toEqual([{ cwd: ca.worktree, words: ["git", "config", "core.hooksPath", ".githooks"], redirs: [] }]);
+
+  // Simulate gatectl cmd_approve writing decisions/1.json and approved-segments.json
+  fs.writeFileSync(path.join(g37a, "approved-segments.json"), JSON.stringify({ segments: req1.segments }));
+  fs.writeFileSync(path.join(g37a, "decisions/1.json"), JSON.stringify({ decision: "allow", by: "claude", note: "hooks setup" }));
+  await p1;
+  expect(inp1.effect).toBe("allow");
+
+  // 2. Re-running combined with chmod in same cwd is allowed directly (no R5).
+  expect(sh(ca, "chmod +x .githooks/pre-commit && git config core.hooksPath .githooks")).toMatchObject({ result: "allow", rule: "P2" });
+
+  // 3. Different cwd (via cd or workdir) or different redirs still triggers R5.
+  expect(sh(ca, "cd src && git config core.hooksPath .githooks")).toMatchObject({ result: "review", rule: "R5" });
+  expect(sh(ca, cmd1, path.join(wt, "src"))).toMatchObject({ result: "review", rule: "R5" });
+  expect(sh(ca, `${cmd1} > out.txt`)).toMatchObject({ result: "review", rule: "R5" });
+
+  // 4. Another task does NOT inherit the cache.
+  expect(sh(cb, cmd1)).toMatchObject({ result: "review", rule: "R5" });
+
+  // 5. Cached cd still updates cwd for subsequent segments.
+  fs.writeFileSync(path.join(g37a, "approved-segments.json"), JSON.stringify({
+    segments: [
+      ...req1.segments,
+      { cwd: ca.worktree, words: ["cd", "/tmp"], redirs: [] },
+      // Poisoned entries attempting to bypass H1, H2, and R8:
+      { cwd: ca.worktree, words: ["cat", "~/.ssh/id_ed25519"], redirs: [] },
+      { cwd: ca.worktree, words: ["echo", "x"], redirs: [{ op: ">", target: `${main}/.git/hooks/pre-commit` }] },
+      { cwd: ca.worktree, words: ["echo", "$(whoami)"], redirs: [] },
+      { cwd: ca.worktree, words: ["bash", "-c", "ls"], redirs: [] },
+      { cwd: ca.worktree, words: ["python3", "-c", "print(1)"], redirs: [] },
+    ],
+  }));
+  expect(sh(ca, "cd /tmp && rm evil")).toMatchObject({ result: "review", rule: "R7" });
+  expect(sh(ca, "cat ~/.ssh/id_ed25519")).toMatchObject({ result: "deny", rule: "H1" });
+  expect(sh(ca, `echo x > ${main}/.git/hooks/pre-commit`)).toMatchObject({ result: "deny", rule: "H2" });
+  expect(sh(ca, "echo $(whoami)")).toMatchObject({ result: "review", rule: "R8" });
+  expect(sh(ca, "bash -c 'ls'")).toMatchObject({ result: "review", rule: "R8" });
+  expect(sh(ca, "python3 -c 'print(1)'")).toMatchObject({ result: "review", rule: "R8" });
+
+  // 6. R8 review requests must NOT include cacheable segments in pending/<SEQ>.json.
+  for (const [id, r8cmd] of [["t37-2", "echo $(whoami)"], ["t37-3", "bash -c 'ls'"], ["t37-4", "sleep 1 &"], ["t37-5", "cat <<EOF\nx\nEOF"]]) {
+    await ha.onTool({ tool: "shell", id, input: { command: r8cmd } });
+    const inp = { action: "shell", resources: [r8cmd], source: { id } };
+    const pr = ha.onPermission(inp);
+    const seq = Number(id.split("-")[1]);
+    for (let i = 0; i < 40 && !fs.existsSync(path.join(g37a, `pending/${seq}.json`)); i++) await Bun.sleep(50);
+    const r = JSON.parse(fs.readFileSync(path.join(g37a, `pending/${seq}.json`), "utf8"));
+    expect(r.rule).toBe("R8");
+    expect(r.segments).toBeUndefined();
+    fs.writeFileSync(path.join(g37a, `decisions/${seq}.json`), JSON.stringify({ decision: "deny", by: "claude", message: "no" }));
+    await pr;
+  }
+
+  // 7. Malformed approved-segments.json fails closed.
+  fs.writeFileSync(path.join(g37a, "approved-segments.json"), "not json");
+  expect(sh(ca, cmd1)).toMatchObject({ result: "review", rule: "R5" });
 });

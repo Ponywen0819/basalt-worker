@@ -1,6 +1,6 @@
 {
   "name": "basalt",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Delegate well-scoped coding tasks to opencode running Qwen4-35B-A3B on a private basalt server, in isolated git worktrees that Claude reviews before applying.",
   "license": "MIT",
   "keywords": ["opencode", "basalt", "delegation", "local-llm"]
